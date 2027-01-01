@@ -1,4 +1,17 @@
-# VoiceFit v13
+# VoiceFit v14 (prepared offline, NOT built/installed yet)
+
+## What changed in v14
+
+Measured against Nettspend reference vs usual/v11/Retune stems: loud phrases were traded for reverb/delay tails, 300-500Hz shoulder was biggest tone miss, presence overshot while 7-10k air was light and 12-16k fizz was 3x, width/space over-applied, Retune0 closest to Nettspend hardness (suggested Retune 2).
+
+- Loud-frame auto-level only; Reset/fresh fit Amount 0.40, Vocal Volume +1.5dB, knee +6dB.
+- EQ: mud/shoulder cut deeper, body restored, presence cap 1.5dB, 7-10k air may lift, 10k+ cut-only, deeper fizz guard; Air band 7-10k, fitted Air cap 0.35 with De-ess 0.55-0.65.
+- Less space/width: reverb/delay/width fits and Lead caps down, ducking stronger.
+- Gentler comp (threshold +12, ratio cap 1.3, release 55-110ms). Hard references Built-in Tune strength 1.00.
+- Safety/UI: non-finite reference/learn sanitised, FFT check failure no longer fits, fresh fit resets panel contamination, status warnings no longer clipped, Auto Key honesty, Antares checklist in info line, reset() clears tails, tail 4s, bogus sample-rate guard.
+- State/parameter ids unchanged; v2-v13 states load. Installed v11 untouched; v13 staged binary still in Downloads. Build v14 green + FL test before installing; acceptance: loud p95 within 0.5dB usual, gap p10 <= usual+6, side/mid -16±2, shoulder <=26%, mud <=13%, body >=25%, presence 5.5-6.5%, air 2.2-3.0%, fizz <=0.7%, TP <=-1.5, tuning R>=0.82 plateau>=0.78.
+
+# VoiceFit v13 notes
 
 ## How to use it (read this first)
 
