@@ -2,7 +2,11 @@
 #include <juce_dsp/juce_dsp.h>
 using namespace juce;
 
-static constexpr int order = 10, N = 1 << order, bands = 28, PSOLA_LAT = 2304;
+// v13: PSOLA/dry ring is 32768 (was 8192). At 8192 an oversized host block
+// (>~5888 samples) overwrote dry samples before the final loop read them,
+// and a long low-pitch grain could write into already-output slots, which
+// then ghosted back one ring wrap later. Latency is unchanged.
+static constexpr int order = 10, N = 1 << order, bands = 28, PSOLA_LAT = 2304, RING = 32768, RING_MASK = RING - 1;
 static float bandHz(int b) { return 60.0f * std::pow(16000.0f / 60.0f, b / float(bands - 1)); }
 struct Profile { float db[bands] {}; float level = -20, range = 0, space = 0, crest = 16; bool valid = false; };
 // Corrupt/old state or voice.bin must never inject NaN/huge values into the EQ or
@@ -463,7 +467,8 @@ static void channelChroma(const AudioBuffer<float>& in, int chan, double sr,
 {
     const int size = 8192, hop = 4096, len = in.getNumSamples();
     dsp::FFT fft(13);
-    std::vector<float> d((size_t) 2 * size);
+    std::vector<float> d((size_t) 2 * size), hann((size_t) size);
+    for (int i = 0; i < size; ++i) hann[(size_t) i] = 0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size);
     std::vector<std::pair<float, float>> peaks;
     std::vector<float> ww;
     std::vector<int> cand;
@@ -471,7 +476,7 @@ static void channelChroma(const AudioBuffer<float>& in, int chan, double sr,
     {
         std::fill(d.begin(), d.end(), 0.0f);
         for (int i = 0; i < size; ++i)
-            d[(size_t) i] = in.getSample(chan, s + i) * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size));
+            d[(size_t) i] = in.getSample(chan, s + i) * hann[(size_t) i]; // v13: window table, not cos() per sample per frame
         fft.performFrequencyOnlyForwardTransform(d.data());
         peaks.clear();
         for (int k = jmax(2, int(80 * size / sr)); k < int(1760 * size / sr) && k < size / 2; ++k)
@@ -523,13 +528,13 @@ static void bassChroma(const AudioBuffer<float>& in, double sr,
     const int size = 16384, hop = 8192, len = in.getNumSamples();
     const int right = in.getNumChannels() > 1 ? 1 : 0;
     dsp::FFT fft(14);
-    std::vector<float> d((size_t) 2 * size);
+    std::vector<float> d((size_t) 2 * size), hann((size_t) size);
+    for (int i = 0; i < size; ++i) hann[(size_t) i] = 0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size);
     for (int s = 0; s + size <= len; s += hop)
     {
         std::fill(d.begin(), d.end(), 0.0f);
         for (int i = 0; i < size; ++i)
-            d[(size_t) i] = 0.5f * (in.getSample(0, s + i) + in.getSample(right, s + i))
-                          * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size));
+            d[(size_t) i] = 0.5f * (in.getSample(0, s + i) + in.getSample(right, s + i)) * hann[(size_t) i];
         fft.performFrequencyOnlyForwardTransform(d.data());
         std::vector<std::pair<float, int>> pk;
         for (int k = jmax(2, int(28 * size / sr)); k < int(170 * size / sr); ++k)
@@ -566,18 +571,33 @@ static void tuningCharacter(const std::vector<float>& x, const AudioBuffer<float
                             float& centsOut, float& hardnessOut)
 {
     centsOut = 0; hardnessOut = 0.5f;
-    const int size = 8192, hop = 1024;
+    const int size = 8192;
+    // v13 cost cap: hop 1024 exactly as calibrated up to ~6M samples (the
+    // 112 s Nettspend anchor is ~4.9M at 44.1 kHz, so its reading is
+    // unchanged); longer references stride wider instead of taking minutes.
+    // Per-frame maths is identical, only frame density drops.
+    const int hop = (int) x.size() > 12000000 ? 4096 : (int) x.size() > 6000000 ? 2048 : 1024;
     if ((int) x.size() < size) return;
     auto circR = [](double sx, double sy, double w) { return w > 0 ? std::sqrt(sx * sx + sy * sy) / w : 0.0; };
     auto hLogistic = [](double r) { return 1.0 / (1.0 + std::exp(-(r - 0.48) / 0.14)); };
 
     // --- HPS F0 + spectral top-2, same FFT frames of the isolate ---
     dsp::FFT fft(13);
-    std::vector<float> d((size_t) 2 * size);
+    std::vector<float> d((size_t) 2 * size), hann((size_t) size);
+    for (int i = 0; i < size; ++i) hann[(size_t) i] = 0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size);
     struct HpsFrame { float midi, conf, rms; };
     std::vector<HpsFrame> hps;
     double specSx = 0, specSy = 0, specW = 0;
     std::vector<float> mags((size_t) size / 2 + 1);
+    // v13: scratch hoisted out of the frame loop (was 3 allocations + 581
+    // pow() calls per frame) and candidate harmonic bins precomputed once.
+    std::vector<float> refBand, scores, sortedScores;
+    double candBin[581][6];
+    for (int ci = 0; ci <= 580; ++ci)
+    {
+        const double f0 = 440.0 * std::pow(2.0, ((45.0 + 0.05 * ci) - 69.0) / 12.0);
+        for (int k = 1; k <= 6; ++k) candBin[ci][k - 1] = k * f0 * size / sr;
+    }
     for (int s = 0; s + size <= (int) x.size(); s += hop)
     {
         double sq = 0;
@@ -586,13 +606,12 @@ static void tuningCharacter(const std::vector<float>& x, const AudioBuffer<float
         {
             const float v = x[(size_t) (s + i)];
             sq += v * v;
-            d[(size_t) i] = v * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size));
+            d[(size_t) i] = v * hann[(size_t) i];
         }
         fft.performFrequencyOnlyForwardTransform(d.data());
         for (int k = 0; k <= size / 2; ++k) mags[(size_t) k] = d[(size_t) k];
-        auto interpMag = [&](double hz) -> double
+        auto interpBin = [&](double bin) -> double
         {
-            const double bin = hz * size / sr;
             if (bin < 0 || bin >= size / 2) return 0.0;
             const int b = int(bin);
             const double f = bin - b;
@@ -600,27 +619,24 @@ static void tuningCharacter(const std::vector<float>& x, const AudioBuffer<float
         };
         // median magnitude 100-4000 Hz as the scale reference
         const int refLo = jmax(1, int(100 * size / sr)), refHi = jmin(size / 2, int(4000 * size / sr));
-        std::vector<float> refBand(mags.begin() + refLo, mags.begin() + refHi);
+        refBand.assign(mags.begin() + refLo, mags.begin() + refHi);
         std::nth_element(refBand.begin(), refBand.begin() + (int) refBand.size() / 2, refBand.end());
         const double ref = jmax(1.0e-9f, refBand[refBand.size() / 2]);
         float bestScore = -1, bestMidi = 60;
-        std::vector<float> scores;
-        scores.reserve(581);
+        scores.clear();
         for (int ci = 0; ci <= 580; ++ci)
         {
-            const float midi = 45.0f + 0.05f * ci;
-            const double f0 = 440.0 * std::pow(2.0, (midi - 69.0) / 12.0);
             double score = 0;
-            for (int k = 1; k <= 6; ++k) score += std::log1p(interpMag(k * f0) / ref) / std::sqrt(double(k));
+            for (int k = 1; k <= 6; ++k) score += std::log1p(interpBin(candBin[ci][k - 1]) / ref) / std::sqrt(double(k));
             scores.push_back(float(score));
-            if (score > bestScore) { bestScore = float(score); bestMidi = midi; }
+            if (score > bestScore) { bestScore = float(score); bestMidi = 45.0f + 0.05f * ci; }
         }
-        std::vector<float> sortedScores = scores;
+        sortedScores = scores;
         std::nth_element(sortedScores.begin(), sortedScores.begin() + (int) sortedScores.size() / 2, sortedScores.end());
         const float medScore = jmax(1.0e-9f, sortedScores[sortedScores.size() / 2]);
         hps.push_back({ bestMidi, bestScore / medScore, float(std::sqrt(sq / size)) });
         // spectral top-2 peaks 120-600 Hz, mag^2 weight, every 2nd frame
-        if ((s / hop) % 2 == 0)
+        if (hop > 1024 || (s / hop) % 2 == 0) // keep spectral-top2 density when striding long files
         {
             std::pair<float, float> top[2] = { { 0, 0 }, { 0, 0 } }; // (mag, midi)
             for (int k = jmax(2, int(120 * size / sr)); k < int(600 * size / sr) && k < size / 2; ++k)
@@ -684,6 +700,7 @@ static void tuningCharacter(const std::vector<float>& x, const AudioBuffer<float
     {
         dsp::FFT yfft(12);
         std::vector<float> yd(8192), prefix(2049);
+        std::vector<double> cmndStore; // v13: hoisted, was allocated per frame
         const int ySize = 2048, yHop = 512;
         const int lagLo = jmax(2, int(sr / 600)), lagHi = jmin(1024, int(sr / 120));
         int frameIdx = 0;
@@ -700,6 +717,11 @@ static void tuningCharacter(const std::vector<float>& x, const AudioBuffer<float
                 yd[(size_t) i] = v; sq += v * v;
                 prefix[(size_t) i + 1] = prefix[(size_t) i] + v * v;
             }
+            if (sq < 1.0e-8 * ySize) // v13: digital silence cannot pass the RMS gate; keep the frame slot for plateau pairing
+            {
+                yin.push_back({ 60.0f, 0.0f, float(std::sqrt(sq / ySize)), frameIdx });
+                continue;
+            }
             yfft.performRealOnlyForwardTransform(yd.data());
             for (int k = 0; k <= 2048; ++k)
             {
@@ -708,7 +730,8 @@ static void tuningCharacter(const std::vector<float>& x, const AudioBuffer<float
             }
             yfft.performRealOnlyInverseTransform(yd.data()); // autocorrelation in yd[0..]
             // Difference function + CMND, precomputed once per frame.
-            std::vector<double> cmndVals((size_t) lagHi + 2, 1.0);
+            cmndStore.assign((size_t) lagHi + 2, 1.0);
+            std::vector<double>& cmndVals = cmndStore;
             {
                 double runSum = 0;
                 for (int lag = 1; lag <= lagHi + 1; ++lag)
@@ -825,22 +848,29 @@ static KeyGuess findKey(const AudioBuffer<float>& in, double sr, const std::vect
 struct Limiter
 {
     std::vector<float> line[2], req, held, hist[2];
-    float taps[3][8] {};
-    int A = 96, dp = 0, gp = 0;
-    float ceil = 0.83f, rel = 0.0003f, follow = 1, lastGain = 1; // -1.62 dBFS: small margin under the -1.5 dBTP target for inter-sample estimate error
+    float taps[3][16] {};
+    int A = 132, dp = 0, gp = 0;
+    // v13: ceiling -1.74 dBFS (was -1.62) with a 16-tap inter-sample estimate
+    // (was 8-tap, which under-reads HF true peaks) and 3 ms lookahead (was
+    // 2 ms) so the gain ramp is spread wider instead of squashing. Only peaks
+    // above the ceiling move; auto-level/Vocal Volume targets are untouched,
+    // so the vocal does not get quieter. Gain AFTER VoiceFit (insert fader,
+    // master, render normalise) can still push a stem over 0 dBTP -- no
+    // in-plugin ceiling can fix downstream gain; keep VoiceFit last.
+    float ceil = 0.818f, rel = 0.0003f, follow = 1, lastGain = 1;
     double sum = 0;
-    int latency() const { return A - 1 + 4; }
+    int latency() const { return A - 1 + 8; }
     void prepare(double sr)
     {
-        A = std::max(8, int(sr * 0.002)); rel = 1.0f - std::exp(-1.0f / float(sr * 0.08));
-        for (int c = 0; c < 2; ++c) { line[c].assign((size_t) latency(), 0.0f); hist[c].assign(8, 0.0f); }
+        A = std::max(8, int(sr * 0.003)); rel = 1.0f - std::exp(-1.0f / float(sr * 0.08));
+        for (int c = 0; c < 2; ++c) { line[c].assign((size_t) latency(), 0.0f); hist[c].assign(16, 0.0f); }
         req.assign((size_t) A, 1.0f); held.assign((size_t) A, 1.0f);
         sum = A; follow = 1; dp = gp = 0;
         for (int p = 0; p < 3; ++p)
-            for (int k = 0; k < 8; ++k)
+            for (int k = 0; k < 16; ++k)
             {
-                double t = 3.14159265358979 * (k - 3 - 0.25 * (p + 1));
-                taps[p][k] = float(std::sin(t) / t * (0.5 + 0.5 * std::cos(t / 4.0)));
+                double t = 3.14159265358979 * (k - 7 - 0.25 * (p + 1));
+                taps[p][k] = float(std::sin(t) / t * (0.5 + 0.5 * std::cos(t / 8.0)));
             }
     }
     void process(float* x, int chans)
@@ -849,13 +879,13 @@ struct Limiter
         for (int c = 0; c < chans; ++c)
         {
             auto& h = hist[c];
-            for (int k = 0; k < 7; ++k) h[(size_t) k] = h[(size_t) (k + 1)];
-            h[7] = x[c];
-            peak = std::max(peak, std::max(std::abs(h[3]), std::abs(h[4])));
+            for (int k = 0; k < 15; ++k) h[(size_t) k] = h[(size_t) (k + 1)];
+            h[15] = x[c];
+            peak = std::max(peak, std::max(std::abs(h[7]), std::abs(h[8])));
             for (int p = 0; p < 3; ++p)
             {
                 float v = 0;
-                for (int k = 0; k < 8; ++k) v += taps[p][k] * h[(size_t) k];
+                for (int k = 0; k < 16; ++k) v += taps[p][k] * h[(size_t) k];
                 peak = std::max(peak, std::abs(v));
             }
         }
@@ -900,6 +930,7 @@ public:
     std::atomic<int> fitKey2 { -1 };
     std::atomic<bool> halvesAgree { false }, fftOk { true };
     std::atomic<float> inPeakDb { -60.0f }, outPeakDb { -60.0f }, limGrDb { 0.0f }; // UI meters, audio thread writes
+    std::atomic<bool> eqFallback { false }; // min-phase EQ failed validation, flat EQ loaded (status line)
     int fitKeyPublic = -1; // guarded by lock, for UI display
     bool keyGate() const { return conf.load() >= 0.35f && halvesAgree.load(); }
     static String keyName(int k) { static const char* n[] = { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" }; return k < 0 ? String("?") : String(n[k % 12]) + (k < 12 ? " Major" : " Minor"); }
@@ -955,8 +986,8 @@ public:
         conv.prepare(spec); conv.reset();
         comp.prepare(spec); comp.setAttack(5.0f); comp.setRelease(90.0f);
         verb.setSampleRate(rate); verb.reset();
-        for (auto* b : { &tuneBuf, &dryBuf, &olaBuf }) { b->setSize(2, 8192); b->clear(); }
-        wsum.assign(8192, 0.0f);
+        for (auto* b : { &tuneBuf, &dryBuf, &olaBuf }) { b->setSize(2, RING); b->clear(); }
+        wsum.assign(RING, 0.0f);
         echo.setSize(2, int(rate * 0.55) + 1); echo.clear();
         verbBuf.setSize(2, jmax(block, 8192)); verbBuf.clear();
         verbDelay.setSize(2, int(rate * 0.04) + 1); verbDelay.clear(); // ~30 ms reverb predelay line
@@ -973,7 +1004,7 @@ public:
         phase = mix = sib = half = 0; ratio = target = 1; lowState[0] = lowState[1] = 0; airLow[0] = airLow[1] = 0; prevTune = false;
         echoLow[0] = echoLow[1] = 0; echoHpLow[0] = echoHpLow[1] = 0;
         verbHpLow[0] = verbHpLow[1] = 0; verbLpLow[0] = verbLpLow[1] = 0;
-        postLow[0] = postLow[1] = 0; airBand[0] = airBand[1] = 0; driveState[0] = driveState[1] = 0;
+        postLow[0] = postLow[1] = 0; airBand[0] = airBand[1] = 0; driveState[0] = driveState[1] = 0; driveHpLow[0] = driveHpLow[1] = 0;
         sideHpLow = sideLpLow = 0; sibPost = duckEnv = verbEnv = 0; verbPos = 0;
         inPeakEnv = outPeakEnv = grEnv = 0; inPeakDb = -60.0f; outPeakDb = -60.0f; limGrDb = 0.0f;
         bypassMix = bypass->get() ? 1.0f : 0.0f;
@@ -1045,7 +1076,7 @@ public:
         // Built-in tuner: streaming PSOLA. Offline test on Shayan's Slow Talk vocal section:
         // granular delay-modulation median pitch deviation 39-44 cents, PSOLA 9 cents.
         int p = pos;
-        for (int i = 0; i < n; ++i, p = (p + 1) & 8191)
+        for (int i = 0; i < n; ++i, p = (p + 1) & RING_MASK)
         {
             for (int c = 0; c < chans; ++c)
             {
@@ -1076,13 +1107,19 @@ public:
                         for (int64 t = c0 - search; t <= c0 + search; ++t)
                         {
                             if (t < 0) continue;
-                            float v = tuneBuf.getSample(0, int(t & 8191));
-                            if (chans > 1) v = 0.5f * (v + tuneBuf.getSample(1, int(t & 8191)));
+                            float v = tuneBuf.getSample(0, int(t & RING_MASK));
+                            if (chans > 1) v = 0.5f * (v + tuneBuf.getSample(1, int(t & RING_MASK)));
                             if (std::abs(v) > bestAbs) { bestAbs = std::abs(v); snappedMark = double(t); }
                         }
                     }
+                    // v13: prune marks far behind the synthesis horizon so
+                    // the per-grain nearest-mark search stays short and no
+                    // pre-gap mark can win; drop-half instead of shifting
+                    // 511 doubles on every add once full.
+                    while (markCount > 0 && marks[0] < synMark - 4096.0)
+                    { std::memmove(marks, marks + 1, sizeof(double) * size_t(markCount - 1)); --markCount; }
                     if (markCount < 512) marks[markCount++] = snappedMark;
-                    else { std::memmove(marks, marks + 1, sizeof(double) * 511); marks[511] = snappedMark; }
+                    else { std::memmove(marks, marks + 256, sizeof(double) * 256); markCount = 256; marks[markCount++] = snappedMark; }
                     anaMark += period;
                 }
                 while (synMark <= double(outPos + 704))
@@ -1096,11 +1133,11 @@ public:
                         for (int j = 0; j < L; ++j)
                         {
                             const int64 t = start + j;
-                            if (t < 0) continue;
+                            if (t < outPos) continue; // v13: never write into already-output slots (ghost one ring wrap later)
                             const float w = hannTable[(size_t) (j * 4096 / L)];
                             for (int c = 0; c < chans; ++c)
-                                olaBuf.setSample(c, int(t & 8191), olaBuf.getSample(c, int(t & 8191)) + tuneBuf.getSample(c, int(t & 8191)) * w);
-                            wsum[(size_t) (t & 8191)] += w;
+                                olaBuf.setSample(c, int(t & RING_MASK), olaBuf.getSample(c, int(t & RING_MASK)) + tuneBuf.getSample(c, int(t & RING_MASK)) * w);
+                            wsum[(size_t) (t & RING_MASK)] += w;
                         }
                         synMark += 256; synSpacing = 0;
                     }
@@ -1109,23 +1146,29 @@ public:
                         // Formant approx: shorter grains = brighter/higher
                         // formant character, longer = darker. 100 = neutral.
                         const float formScale = jlimit(0.7f, 1.4f, 100.0f / jmax(20.0f, formant->get()));
-                        const int L = jlimit(64, 4096, int(std::round(2.0f * period * formScale))), half = L / 2;
-                        double am = synMark, bd = 1.5 * period; // stale marks from before a gap must not win
+                        double am = synMark, bd = 0.75 * period; // v13: stale marks from before a gap must not win (was 1.5 periods)
                         for (int m = 0; m < markCount; ++m)
                         {
                             const double d = std::abs(marks[m] - synMark);
                             if (d < bd) { bd = d; am = marks[m]; }
                         }
+                        // v13 ring guard: the grain source must not read past
+                        // the newest written sample (cur). For very low pitch /
+                        // low Formant the old 2-period grain read stale audio
+                        // from one ring wrap ago. Cap the grain to the audio
+                        // that actually exists; spacing/pitch are unchanged.
+                        const int maxHalf = jmax(32, int(cur - int64(std::round(am))));
+                        const int L = jlimit(64, 4096, jmin(int(std::round(2.0f * period * formScale)), 2 * maxHalf)), half = L / 2;
                         const int64 start = int64(std::round(synMark)) - half;
                         const int64 src = int64(std::round(am)) - half;
                         for (int j = 0; j < L; ++j)
                         {
                             const int64 t = start + j;
-                            if (t < 0) continue;
+                            if (t < outPos) continue; // already output: writing there ghosts +RING samples later
                             const float w = hannTable[(size_t) (j * 4096 / L)];
                             for (int c = 0; c < chans; ++c)
-                                olaBuf.setSample(c, int(t & 8191), olaBuf.getSample(c, int(t & 8191)) + tuneBuf.getSample(c, int((src + j) & 8191)) * w);
-                            wsum[(size_t) (t & 8191)] += w;
+                                olaBuf.setSample(c, int(t & RING_MASK), olaBuf.getSample(c, int(t & RING_MASK)) + tuneBuf.getSample(c, int((src + j) & RING_MASK)) * w);
+                            wsum[(size_t) (t & RING_MASK)] += w;
                         }
                         // v11 grain spacing from the TARGET note: period/ratio
                         // is the target period only if the detected period is
@@ -1155,21 +1198,21 @@ public:
                 if (outPos < 0) y = 0.0f;
                 else if (tune)
                 {
-                    const float ws = wsum[(size_t) (outPos & 8191)];
-                    const float tuned = (olaBuf.getSample(c, int(outPos & 8191))
-                         + dryBuf.getSample(c, int(outPos & 8191)) * jmax(0.0f, 0.6f - ws)) / jmax(ws, 0.6f);
+                    const float ws = wsum[(size_t) (outPos & RING_MASK)];
+                    const float tuned = (olaBuf.getSample(c, int(outPos & RING_MASK))
+                         + dryBuf.getSample(c, int(outPos & RING_MASK)) * jmax(0.0f, 0.6f - ws)) / jmax(ws, 0.6f);
                     const float mixAmt = tuneMix->get() / 100.0f; // Mix 100 = fully tuned
-                    y = tuned * mixAmt + dryBuf.getSample(c, int(outPos & 8191)) * (1.0f - mixAmt);
+                    y = tuned * mixAmt + dryBuf.getSample(c, int(outPos & RING_MASK)) * (1.0f - mixAmt);
                 }
                 else
-                    y = dryBuf.getSample(c, int(outPos & 8191));
+                    y = dryBuf.getSample(c, int(outPos & RING_MASK));
                 buf.setSample(c, i, y);
             }
             if (outPos >= 0)
             {
-                olaBuf.setSample(0, int(outPos & 8191), 0.0f);
-                olaBuf.setSample(1, int(outPos & 8191), 0.0f);
-                wsum[(size_t) (outPos & 8191)] = 0.0f;
+                olaBuf.setSample(0, int(outPos & RING_MASK), 0.0f);
+                olaBuf.setSample(1, int(outPos & RING_MASK), 0.0f);
+                wsum[(size_t) (outPos & RING_MASK)] = 0.0f;
             }
         }
         dsp::AudioBlock<float> block = dsp::AudioBlock<float>(buf).getSubsetChannelBlock(0, (size_t) chans);
@@ -1191,6 +1234,7 @@ public:
         const float deessFloor = 0.35f * jlimit(0.0f, 1.0f, (airEff - 0.10f) / 0.20f);
         const float deessAmt = jmax(smDeess, deessFloor) * (0.6f + 0.4f * amt);
         const float sibThr = 0.56f - 0.12f * jlimit(0.0f, 1.0f, airEff); // lower: sib peaks measured +3.6 dB
+        const float sibAtk = 1.0f - std::exp(-1.0f / float(sr * 0.00113)), sibRel = 1.0f - std::exp(-1.0f / float(sr * 0.0113)); // v13: was fixed per-sample (rate-dependent)
         for (int i = 0; i < n; ++i)
         {
             float high[2] {}, target = 0;
@@ -1201,7 +1245,7 @@ public:
                 high[c] = x - lowState[c];
                 target = jmax(target, std::abs(high[c]) / (std::abs(x) + 0.001f));
             }
-            sib += (target > sib ? 0.02f : 0.002f) * (target - sib);
+            sib += (target > sib ? sibAtk : sibRel) * (target - sib);
             const float cap = 0.60f + 0.15f * jlimit(0.0f, 1.0f, (sib - 0.75f) / 0.20f); // extreme sibilance may cut deeper
             const float cut = jlimit(0.0f, cap, jlimit(0.0f, 0.7f, (sib - sibThr) * 2.0f) * deessAmt * 1.9f);
             for (int c = 0; c < chans; ++c) buf.setSample(c, i, buf.getSample(c, i) - cut * high[c]);
@@ -1217,6 +1261,7 @@ public:
         const float drive = 1.0f + 3.5f * smDrive * amt;
         const float driveMix = 0.32f * jlimit(0.0f, 1.0f, amt * 1.5f) * jlimit(0.0f, 1.0f, smDrive * 4.0f);
         const float driveCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 7000.0f / float(sr));
+        const float driveHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 300.0f / float(sr)); // v13: drive delta high-passed, no mud refill
         // Delay wet: audible but capped/filtered/ducked. Fitted knob ~0.12 at
         // Amount 0.5 now lands ~0.10 wet (-20 dB) instead of 0.024 (-32 dB).
         const float dlCap = md == 1 ? 0.08f : md == 2 ? 0.28f : 0.16f;
@@ -1246,7 +1291,8 @@ public:
                 x[c] = buf.getSample(c, i);
                 const float sat = std::tanh(x[c] * drive) / std::sqrt(drive);
                 driveState[c] += driveCoef * ((sat - x[c]) - driveState[c]);
-                x[c] += driveMix * driveState[c];
+                driveHpLow[c] += driveHpCoef * (driveState[c] - driveHpLow[c]);
+                x[c] += driveMix * (driveState[c] - driveHpLow[c]);
                 level = jmax(level, std::abs(x[c]));
             }
             duckEnv += (level > duckEnv ? duckAtk : duckRel) * (level - duckEnv);
@@ -1276,7 +1322,7 @@ public:
         verb.setParameters(rp);
         const float verbCap = md == 1 ? 0.09f : md == 2 ? 0.30f : 0.18f;
         const float verbGain = jmin(verbCap, smReverb * fxAmt * 1.15f * space);
-        const float verbHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 250.0f / float(sr));
+        const float verbHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 300.0f / float(sr)); // v13: 250->300 Hz, tail mud
         const float verbLpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 6000.0f / float(sr));
         const int vLen = verbDelay.getNumSamples(), preDelay = jlimit(1, vLen - 1, int(sr * 0.03));
         for (int base = 0; base < n; base += verbBuf.getNumSamples())
@@ -1323,7 +1369,7 @@ public:
         const float effGainDb = smGainDb <= 4.0f ? smGainDb : 4.0f + (smGainDb - 4.0f) * 0.55f;
         const float out = Decibels::decibelsToGain(effGainDb), airG = airEff;
         const int latency = PSOLA_LAT; // v11 min-phase EQ: no N/2 delay to align against
-        auto dryAt = [&](int c, int i) { return dryBuf.getSample(c, (pos + i - latency + 16384) & 8191); };
+        auto dryAt = [&](int c, int i) { return dryBuf.getSample(c, (pos + i - latency + RING) & RING_MASK); };
         double d2 = 0, w2 = 0; // both channels: a panned/doubled vocal must not fool the level
         for (int i = 0; i < n; ++i)
             for (int c = 0; c < chans; ++c)
@@ -1370,6 +1416,7 @@ public:
         // sibilance the first de-esser had already controlled (analysis s.5).
         const float guardAmt = jlimit(0.0f, 1.0f, 0.30f + 0.70f * jmax(smDeess, deessFloor));
         const float guardThr = 0.50f - 0.10f * jlimit(0.0f, 1.0f, airEff);
+        const float guardAtk = 1.0f - std::exp(-1.0f / float(sr * 0.00075)), guardRel = 1.0f - std::exp(-1.0f / float(sr * 0.0075)); // v13: rate-correct, same taus at 44.1 kHz
         double o2 = 0;
         float outPk = 0;
         const float bypassK = 1.0f - std::exp(-1.0f / float(sr * 0.01)); // ~10 ms at any rate
@@ -1403,7 +1450,7 @@ public:
                 postLow[c] += postCoef * (w[c] - postLow[c]);
                 guardTarget = jmax(guardTarget, std::abs(w[c] - postLow[c]) / (std::abs(w[c]) + 0.001f));
             }
-            sibPost += (guardTarget > sibPost ? 0.03f : 0.003f) * (guardTarget - sibPost);
+            sibPost += (guardTarget > sibPost ? guardAtk : guardRel) * (guardTarget - sibPost);
             const float guardCut = jlimit(0.0f, 0.55f, jlimit(0.0f, 0.7f, (sibPost - guardThr) * 1.8f) * guardAmt);
             for (int c = 0; c < chans; ++c)
             {
@@ -1411,7 +1458,7 @@ public:
                 x[c] = w[c] + bypassMix * (dryAt(c, i) * matchGain - w[c]);
                 x[c] = finiteClamp(x[c], -2.0f, 2.0f, 0.0f);
             }
-            lim.process(x, chans); // ceiling -1.62 dBFS at the plugin output, hard-clamped in Limiter
+            lim.process(x, chans); // ceiling -1.74 dBFS at the plugin output, hard-clamped in Limiter
             for (int c = 0; c < chans; ++c) { o2 += x[c] * x[c]; outPk = jmax(outPk, std::abs(x[c])); }
             for (int c = 0; c < chans; ++c) buf.setSample(c, i, x[c]);
         }
@@ -1595,11 +1642,14 @@ public:
         set(retuneSpeed, float(suggestedRetune())); // panel + Built-in retune follow the reference hardness
         // Delay amount follows echo evidence (delayConf) and space, in an
         // audible range now that repeats are filtered/ducked/capped.
-        set(delayAmt, jlimit(0.08f, 0.22f, 0.08f + 0.07f * spaceEst.load() + 0.09f * delayConf.load())); // audible range; wet is filtered+ducked, capped in process
-        set(width, jlimit(0.16f, 0.30f, 0.16f + 0.14f * widthEst.load())); // Lead wet/presence-side width; widthEst is full-mix, so cap it
+        // v13: delay amount follows echo EVIDENCE. The old 0.08 floor invented
+        // audible delay on references with no echo at all; with no evidence it
+        // now fits near-dry, with strong evidence up to the same 0.22 cap.
+        set(delayAmt, jlimit(0.04f, 0.22f, 0.04f + 0.05f * spaceEst.load() + 0.13f * delayConf.load()));
+        set(width, jlimit(0.14f, 0.30f, 0.14f + 0.16f * widthEst.load())); // Lead wet/presence-side width; widthEst is full-mix, so cap it
         if (ref.valid)
         {
-            set(reverbAmt, jlimit(0.14f, 0.28f, 0.14f + 0.14f * ref.space)); // parallel send now: dry stays 1.0, wet capped in process
+            set(reverbAmt, jlimit(0.12f, 0.28f, 0.12f + 0.16f * ref.space)); // v13: drier floor for dry references; parallel send, dry stays 1.0
             // Crest is a weak distortion proxy (a loud mastered beat leaks in and
             // lowers it), so the drive estimate is bounded tighter than v8.
             set(driveAmt, jlimit(0.0f, 0.22f, (13.0f - ref.crest) / 20.0f)); // parallel + gentler: harmonics without mud refill/fizz
@@ -1656,6 +1706,15 @@ public:
             getParameters()[i]->setValueNotifyingHost(std::isfinite(v) ? jlimit(0.0f, 1.0f, v)
                                                                        : getParameters()[i]->getDefaultValue());
         }
+        // v13 old-state panel defaults: parameters appended after the saved
+        // state's version (panel controls in v2-v10 states; strength/de-ess/
+        // air/mode/tuneMode in v2, tuneMode in v3) must reset to their
+        // defaults, not inherit whatever the previous preset/project left in
+        // this instance -- e.g. an old preset must never inherit Auto Key On
+        // or Retune 0. State magic/format unchanged (0x56460011, 24 params),
+        // so v12 and v13 load each other's states and v2-v12 still load.
+        for (int i = count_; i < getParameters().size(); ++i)
+            getParameters()[i]->setValueNotifyingHost(getParameters()[i]->getDefaultValue());
         const ScopedLock sl(lock);
         Profile r, v;
         in.read(&r, sizeof(Profile)); in.read(&v, sizeof(Profile));
@@ -1663,7 +1722,7 @@ public:
         ref = r;
         if (v.valid) mine = v;
         songName = in.readString();
-        if (magic >= 0x56460003) { fitKey = jlimit(-1, 23, in.readInt()); conf = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.0f); cents = finiteClamp(in.readFloat(), -50.0f, 50.0f, 0.0f); }
+        if (magic >= 0x56460003) { fitKey = jlimit(-1, 23, in.readInt()); conf = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.0f); cents = finiteClamp(in.readFloat(), -10.0f, 10.0f, 0.0f); } // v13: clamp at load, matching the applied +-10c limit
         else fitKey = -1;
         if (magic >= 0x56460004 && in.getNumBytesRemaining() >= 12) { hardness = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.5f); widthEst = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.2f); spaceEst = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.5f); }
         if (magic >= 0x56460006 && in.getNumBytesRemaining() >= 4) delayEst = finiteClamp(in.readFloat(), 0.12f, 0.45f, 0.25f);
@@ -1709,8 +1768,8 @@ private:
             float v = 0.0f;
             if (t >= 0)
             {
-                v = tuneBuf.getSample(0, int(t & 8191));
-                if (chans > 1) v = 0.5f * (v + tuneBuf.getSample(1, int(t & 8191)));
+                v = tuneBuf.getSample(0, int(t & RING_MASK));
+                if (chans > 1) v = 0.5f * (v + tuneBuf.getSample(1, int(t & RING_MASK)));
             }
             f[i] = v;
             sq += v * v;
@@ -1788,7 +1847,6 @@ private:
             if (fr == frame) centre = framePeriod[idx];
             if (framePeriod[idx] > 0) vals[count++] = framePeriod[idx];
         }
-        (void) centre;
         if (count < 2) // unvoiced: bypass tuning (dry grain), forget the last note
         {
             if (ratioOut != nullptr) { lastSnapped = -999; smoothLogRatio = 0; *ratioOut = 1.0f; }
@@ -1800,8 +1858,16 @@ private:
             if (ratioOut != nullptr) { lastSnapped = -999; smoothLogRatio = 0; *ratioOut = 1.0f; }
             return 0.0f;
         }
-        const float period = (count % 2 == 1) ? vals[count / 2]
-                                              : 0.5f * (vals[count / 2 - 1] + vals[count / 2]);
+        float period = (count % 2 == 1) ? vals[count / 2]
+                                        : 0.5f * (vals[count / 2 - 1] + vals[count / 2]);
+        // v13 detector-lag trim: the centred 5-frame median lags note moves
+        // by ~2 hops. When the centre frame is voiced and agrees with the
+        // median within 3%, blend toward it (bounded: at most 1.5% period
+        // shift, ~26 cents worst case, typically far less). The median still
+        // rejects stray frames; PSOLA_LAT is unchanged because the centred
+        // median is what measured 9c vs 32c causal offline.
+        if (centre > 0 && std::abs(centre - period) <= 0.03f * period)
+            period = 0.5f * (centre + period);
         if (ratioOut != nullptr)
         {
             // Applied tuning offset clamped to +-10 cents whatever the fit/state
@@ -1924,9 +1990,12 @@ private:
         // is protected, clarity may lift, presence/air have NO floors.
         auto clampGainDb = [presCap, airCap](float hz, float g)
         {
-            if (hz < 120.0f)  return jlimit(-8.0f, -1.0f, g);  // sub/leak: cut only
-            if (hz < 300.0f)  return jlimit(-8.0f, -2.0f, g);  // mud: cut, bias built into the cap
-            if (hz < 500.0f)  return jlimit(-5.0f, -0.5f, g);  // mud shoulder
+            // v13 mud regression trim: upper bounds 0.5 dB deeper (pre-Amount,
+            // ~0.35 dB at Amount 0.5). v11 still measured muddier than the
+            // usual chain; Amount down remains the escape for a thin voice.
+            if (hz < 120.0f)  return jlimit(-8.0f, -1.5f, g);  // sub/leak: cut only
+            if (hz < 300.0f)  return jlimit(-8.0f, -2.5f, g);  // mud: cut, bias built into the cap
+            if (hz < 500.0f)  return jlimit(-5.0f, -1.0f, g);  // mud shoulder
             if (hz < 1000.0f) return jlimit(-2.0f, 2.0f, g);   // body: protect it
             if (hz < 3000.0f) return jlimit(-3.0f, 3.5f, g);   // clarity deficit band may lift
             if (hz < 7000.0f) return jlimit(-3.0f, presCap, g);// presence: capped, no floor
@@ -2025,17 +2094,28 @@ private:
         }
         const int taps = sr > 60000.0 ? 2048 : N;
         AudioBuffer<float> ir(1, taps);
-        bool irOk = std::isfinite(d[0]) && std::abs(d[0]) > 1.0e-6f;
+        // v13 fallback validation: check the WHOLE IR before writing any of
+        // it. The old loop flipped irOk mid-write, so a NaN at tap 500 loaded
+        // 500 real taps + zeros, and a tiny h[0] silently loaded flat EQ
+        // while fitReady/comp still claimed a fit. Now: finite taps, sane
+        // h[0]/energy/DC, else a clean delta + eqFallback flag for the UI.
+        bool irOk = true;
+        double irEnergy = 0, irSum = 0;
         for (int i = 0; i < taps; ++i)
         {
-            if (! std::isfinite(d[(size_t) i])) irOk = false;
-            ir.setSample(0, i, irOk ? finiteClamp(d[(size_t) i], -4.0f, 4.0f, 0.0f) : (i == 0 ? 1.0f : 0.0f));
+            if (! std::isfinite(d[(size_t) i]) || std::abs(d[(size_t) i]) > 4.0f) irOk = false;
+            else { irEnergy += double(d[(size_t) i]) * d[(size_t) i]; irSum += d[(size_t) i]; }
         }
+        if (ready && (d[0] < 0.1f || d[0] > 4.0f || irEnergy < 0.01 || irEnergy > 16.0 || irSum < -0.25 || irSum > 2.5))
+            irOk = false;
+        eqFallback = ready && ! irOk;
+        for (int i = 0; i < taps; ++i)
+            ir.setSample(0, i, irOk ? d[(size_t) i] : (i == 0 ? 1.0f : 0.0f));
         conv.loadImpulseResponse(std::move(ir), sr, dsp::Convolution::Stereo::no, dsp::Convolution::Trim::no, dsp::Convolution::Normalise::no);
         // Gentler, higher threshold than v7 (mine.level-2 crushed an already-loud usual
         // chain into mud); ratio capped and scaled by Amount. Auto-level makes up level.
         threshold = ready ? jlimit(-16.0f, -6.0f, mine.level + 9.0f) : 0.0f; // +3 dB vs v9: dynamics were squashed (crest 8.1, LRA 2.6)
-        compRatio = ready ? 1.0f + lastAmount * jlimit(0.3f, 1.8f, (mine.range - ref.range) / 2.0f + 1.2f) : 1.0f;
+        compRatio = ready ? 1.0f + lastAmount * jlimit(0.3f, 1.5f, (mine.range - ref.range) / 2.0f + 1.2f) : 1.0f; // v13: ratio cap 1.8->1.5, dynamics were squashed
         // Attack/release from the reference character: a punchy high-crest
         // reference keeps a slower attack (transients survive), a squashed
         // low-crest one gets a fast attack; a spacious reference gets a longer
@@ -2061,7 +2141,7 @@ private:
     std::atomic<bool> fitReady { false };
     double dryE = 0, wetE = 0, outE = 0;
     float autoGain = 1, matchGain = 1, airLow[2] {}, airBand[2] {}, echoLow[2] {}, echoHpLow[2] {}, bypassMix = 0;
-    float verbHpLow[2] {}, verbLpLow[2] {}, postLow[2] {}, driveState[2] {}, sideHpLow = 0, sideLpLow = 0;
+    float verbHpLow[2] {}, verbLpLow[2] {}, postLow[2] {}, driveState[2] {}, driveHpLow[2] {}, sideHpLow = 0, sideLpLow = 0;
     float sibPost = 0, duckEnv = 0, verbEnv = 0;
     int verbPos = 0;
     float inPeakEnv = 0, outPeakEnv = 0, grEnv = 0;
@@ -2111,7 +2191,7 @@ public:
         vocalVol.setTextValueSuffix(" dB");
         vocalVol.setColour(Slider::thumbColourId, Colour(0xff4aa8ff));
         vocalVolLabel.setText("Vocal Volume", dontSendNotification);
-        vocalVol.setTooltip("Your vocal level. Above +4 dB it soft-knees: past there raw gain is mostly limiter squash, not loudness. Keep VoiceFit last on the insert with no gain after it, or renders can clip after the plugin.");
+        vocalVol.setTooltip("Your vocal level. Above +4 dB it soft-knees: past there raw gain is mostly limiter squash, not loudness. Keep VoiceFit last on the insert with no gain after it (fader/master/render gain after it can still clip a stem over 0 dBTP).");
         vocalVolLabel.setFont(FontOptions(17.0f).withStyle("Bold"));
         vocalVolLabel.setJustificationType(Justification::centredLeft);
         vv = std::make_unique<SliderParameterAttachment>(*p.gainDb, vocalVol);
@@ -2421,7 +2501,8 @@ private:
                               + "  |  drive " + String(p.driveAmt->get(), 2) + " rev " + String(p.reverbAmt->get(), 2)
                               + " dly " + String(p.delayAmt->get(), 2) + " wid " + String(p.width->get(), 2)
                               + " deess " + String(p.deess->get(), 2) + " air " + String(p.air->get(), 2)
-                              + (p.fftOk.load() ? "" : "  |  FFT CHECK FAILED"), dontSendNotification);
+                              + (p.fftOk.load() ? "" : "  |  FFT CHECK FAILED")
+                              + (p.eqFallback.load() ? "  |  EQ FALLBACK (flat) - refit" : ""), dontSendNotification);
             const int tmIdx = p.tuneMode->getIndex();
             const String beatKey = p.key->choices[p.key->getIndex()] + " " + p.scale->choices[p.scale->getIndex()];
             const String meters = "  |  pk " + String(p.inPeakDb.load(), 0) + "/" + String(p.outPeakDb.load(), 0)

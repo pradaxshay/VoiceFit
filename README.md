@@ -1,4 +1,4 @@
-# VoiceFit v12
+# VoiceFit v13
 
 ## How to use it (read this first)
 
@@ -25,7 +25,7 @@ preset exactly as it is, put Auto-Tune Pro 11 before VoiceFit (default mode), th
    status line; the only way it becomes the beat key is you pressing
    **Use song key … (confidence %)**.
 5. **Watch the meters** in the info line: `pk in/out dB lim -X`. VoiceFit's own output
-   ceiling is -1.62 dBFS and cannot clip at the plugin output. If a rendered stem still
+   ceiling is -1.74 dBFS and cannot clip at the plugin output. If a rendered stem still
    clips, gain **after** VoiceFit (insert fader, master, render normalise) added it —
    keep VoiceFit last with no gain after it. `INPUT CLIPPING` means the signal arriving
    at VoiceFit is already at 0 dBFS; `SQUASHING` means the limiter is eating >3 dB
@@ -43,6 +43,67 @@ preset exactly as it is, put Auto-Tune Pro 11 before VoiceFit (default mode), th
 
 Reset to fit restores Amount 0.50, Vocal Volume 0, and the fitted defaults below. It
 does not touch the beat key.
+
+## What changed in v13 (code-review fixes, no new controls)
+
+Parameter ids/order/ranges and the state format are **unchanged** (magic
+`0x56460011`, 24 parameters): v2–v12 states/presets load in v13, and v13
+states load in v12. Pro 11 stays the default tuning mode, the beat key stays
+manual, Vocal Volume and the auto-level target are untouched — the voice does
+not get quieter. Refit/Reset after updating to land the new fitted
+space/delay defaults; loading an old preset keeps its saved knobs.
+
+- **PSOLA ring buffer**: ring 8192 → 32768 samples (latency unchanged). At
+  8192, a host block over ~5888 samples overwrote dry audio before the final
+  loop read it, a long low-pitch/Formant grain could read stale audio from
+  one ring wrap ago and write into already-output slots (ghosting back one
+  wrap later). Grains now never read past the newest sample or write into
+  output slots, stale analysis marks are pruned, and the nearest-mark search
+  is shorter. Detector lag trim: the period blends toward the centre frame
+  when it agrees with the centred median within 3% (bounded shift);
+  `PSOLA_LAT` is unchanged because the centred median is what measured
+  9 cents vs 32 cents causal offline — live monitoring through the plugin
+  still adds ~52 ms at 44.1 kHz, host delay compensation covers playback.
+- **Old-state panel defaults**: loading a v2–v10 state/preset now resets
+  parameters that did not exist in that version (panel controls; in v2 also
+  strength/de-ess/air/mode/tuneMode) to their defaults instead of inheriting
+  the previous preset's values — an old preset can no longer inherit
+  Auto Key On or Retune 0. Stored tuning offset is clamped to ±10 cents at
+  load, matching the applied limit.
+- **Limiter / true peak**: ceiling -1.62 → **-1.74 dBFS**, inter-sample
+  estimate 8 → 16 taps, lookahead 2 → 3 ms (reported latency +48 samples at
+  44.1 kHz, constant across modes). Only peaks above the ceiling move;
+  auto-level/Vocal Volume are not turned down. Standalone synthetic test
+  (hot 997 Hz + 12.3 kHz, bursts): approx true peak -1.36 → -1.57 dBTP at
+  44.1 kHz. Gain **after** VoiceFit (insert fader, master, render
+  normalise) can still push a stem over 0 dBTP — keep VoiceFit last with no
+  gain after it.
+- **Mud / tone / dynamics**: mud EQ upper bounds 0.5 dB deeper pre-Amount
+  (sub -1.5, 120–300 Hz -2.5, shoulder -1.0; ~0.35 dB at Amount 0.5),
+  distortion delta high-passed at 300 Hz (no mud refill), reverb send
+  high-pass 250 → 300 Hz, compressor ratio cap 1.8 → 1.5. De-ess/guard
+  detector time constants are now sample-rate correct (identical at
+  44.1 kHz).
+- **Space estimation**: fitted Delay follows echo evidence
+  (`0.04 + 0.05·space + 0.13·delayConf`, cap 0.22) instead of a 0.08 floor
+  that invented delay on dry references; fitted Reverb floor 0.14 → 0.12
+  with a wider space range; fitted Width floor 0.16 → 0.14.
+- **Minimum-phase EQ fallback**: the whole IR is validated (finite taps,
+  sane h[0]/energy/DC) before any of it loads. The old loop could load a
+  partial IR, or flat EQ silently while still claiming a fit; now a failed
+  design loads a clean delta and the status line shows
+  `EQ FALLBACK (flat) - refit`.
+- **Hardness estimator cost**: window tables instead of `cos()` per sample
+  per frame (key/bass/hardness analysis), scratch buffers hoisted, candidate
+  harmonic bins precomputed (was 581 `pow()` per frame), silent YIN frames
+  skipped, and references over ~6M samples stride the HPS hop wider
+  (per-frame maths identical; the ~4.9M-sample Nettspend anchor is
+  unchanged). Analysis still runs on the background thread; no allocation
+  or file I/O was added to the audio thread.
+
+Not changed on purpose: PSOLA latency (see above), beat-key rules, Pro 11
+panel honesty (it still cannot move Antares knobs), Amount/Vocal Volume
+behaviour, and every parameter id.
 
 ## What changed in v12
 
