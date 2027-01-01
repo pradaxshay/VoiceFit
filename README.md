@@ -1,4 +1,4 @@
-# VoiceFit v11
+# VoiceFit v12
 
 ## How to use it (read this first)
 
@@ -44,7 +44,7 @@ preset exactly as it is, put Auto-Tune Pro 11 before VoiceFit (default mode), th
 Reset to fit restores Amount 0.50, Vocal Volume 0, and the fitted defaults below. It
 does not touch the beat key.
 
-## What changed in v11
+## What changed in v12
 
 Merge candidates from the Claude v4 comparison (its v4 was based on v3 and is
 not installed; these ideas were re-implemented on v10):

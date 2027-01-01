@@ -1760,11 +1760,11 @@ private:
         // voiced continuity +3pp, deviation unchanged. (Parabolic period
         // interpolation measured worse offline; integer period stays.)
         const bool enter = best >= 0.80f - 0.0024f * tracking->get(); // Tracking 50 -> 0.68 as v10
-        // Stay-voiced may bridge a gap of up to 2 frames (~12 ms: a consonant
+        // Stay-voiced may bridge a gap of up to 6 frames (~35 ms: a consonant
         // dip inside a held note) if the period still agrees with the last
         // voiced one; v9 forgot the period after a single unvoiced frame and
         // then demanded the strict enter threshold mid-note.
-        const float refPeriod = prevPeriod > 0 ? prevPeriod : (unvoicedRun <= 2 ? lastVoicedPeriod : 0.0f);
+        const float refPeriod = prevPeriod > 0 ? prevPeriod : (unvoicedRun <= 6 ? lastVoicedPeriod : 0.0f);
         const bool stay = refPeriod > 0 && best >= 0.67f - 0.0024f * tracking->get()
                        && std::abs(float(lag) - refPeriod) <= 0.08f * refPeriod;
         framePeriod[idx] = ((enter || stay) && lag > 0 && rms >= 0.0025f) ? float(lag) : 0.0f;
@@ -1852,7 +1852,12 @@ private:
             const float holdBack = 1.0f - 0.003f * humanize->get() - 0.004f * vibrato->get();
             const float targetLog = strength->get() * jlimit(0.2f, 1.0f, holdBack) * corr * fade / 12.0f;
             const float k = jlimit(0.08f, 1.0f, (1.0f - retuneSpeed->get() / 55.0f) * (0.55f + 0.45f * strength->get()));
-            smoothLogRatio += k * (targetLog - smoothLogRatio);
+            // Claude merge: at hardest settings land straight on the note,
+            // no log-domain glide smearing the snap.
+            if (strength->get() >= 0.95f && retuneSpeed->get() <= 4.0f && flexTune->get() <= 1.0f)
+                smoothLogRatio = targetLog;
+            else
+                smoothLogRatio += k * (targetLog - smoothLogRatio);
             *ratioOut = std::pow(2.0f, smoothLogRatio);
         }
         return period;
@@ -2134,7 +2139,7 @@ public:
         tuneModeBox.onClick = [this]
         { p.tuneMode->setValueNotifyingHost(p.tuneMode->convertTo0to1(float((p.tuneMode->getIndex() + 1) % 3))); };
         useSongKeyBtn.onClick = [this] { p.useSongKey(); };
-        beatKeyLabel.setText("BEAT KEY (manual - always wins)", dontSendNotification);
+        beatKeyLabel.setText("BEAT KEY (manual wins)", dontSendNotification);
         beatKeyLabel.setJustificationType(Justification::centredLeft);
         beatKeyLabel.setFont(FontOptions(13.0f).withStyle("Bold"));
         keyVal.setTooltip("Beat key: set this to your beat with < >. The fitted song key never overwrites this.");
@@ -2330,6 +2335,12 @@ public:
         panelVoice.setVisible(openPanel); panelAutoKey.setVisible(openPanel);
         panelNote.setVisible(openPanel); panelKeyLabel.setVisible(openPanel);
         for (int i = 0; i < 7; ++i) { panelSliders[i].setVisible(openPanel); panelLabels[i].setVisible(openPanel); }
+        // v12: main controls must not draw through the settings panel.
+        for (Component* c : std::initializer_list<Component*> { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load,
+                                                               &bypass, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &status, &info, &source, &flip, &reset, &modeBox, &tuneModeBox, &list, &vocalVol, &vocalVolLabel, &beatKeyLabel,
+                                                               &pro11Btn, &builtinBtn })
+            c->setVisible(! openPanel);
+        for (int i = 0; i < 9; ++i) if (i != 5) { knobs[i].setVisible(! openPanel); labels[i].setVisible(! openPanel); }
         if (which == 1)
             panelNote.setText("Match these in Auto-Tune Pro 11: press F9 (Mixer), click Insert 6, then Slot 1 Auto-Tune Pro. "
                               "VoiceFit cannot move Antares knobs from Insert 10, so this panel saves/shows the exact settings instead of faking it. "
@@ -2358,12 +2369,12 @@ public:
         source.setBounds(354, 190, 140, 28); bypass.setBounds(500, 190, 124, 28);
         status.setBounds(16, 226, 608, 22); info.setBounds(16, 248, 608, 22);
         vocalVolLabel.setBounds(20, 286, 132, 32); vocalVol.setBounds(154, 286, 466, 32);
-        tune.setBounds(0, 0, 0, 0); beatKeyLabel.setBounds(176, 330, 204, 18);
-        useSongKeyBtn.setBounds(386, 328, 238, 20);
-        keyDown.setBounds(176, 328, 28, 26); keyVal.setBounds(206, 328, 52, 26); keyUp.setBounds(260, 328, 28, 26);
-        scaleVal.setBounds(292, 328, 80, 26);
-        flip.setBounds(378, 328, 80, 26); modeBox.setBounds(464, 328, 66, 26); reset.setBounds(536, 328, 88, 26);
-        tuneModeBox.setBounds(16, 328, 154, 26);
+        tune.setBounds(0, 0, 0, 0); beatKeyLabel.setBounds(164, 326, 200, 16);
+        useSongKeyBtn.setBounds(386, 326, 238, 16);
+        keyDown.setBounds(164, 342, 28, 24); keyVal.setBounds(194, 342, 44, 24); keyUp.setBounds(240, 342, 28, 24);
+        scaleVal.setBounds(272, 342, 72, 24);
+        flip.setBounds(348, 342, 80, 24); modeBox.setBounds(432, 342, 62, 24); reset.setBounds(498, 342, 126, 24);
+        tuneModeBox.setBounds(16, 342, 140, 24);
         list.setBounds(160, 104, 320, 28); save.setBounds(210, 142, 100, 30); load.setBounds(330, 142, 100, 30);
         for (int i = 0; i < 9; ++i)
         {
@@ -2372,8 +2383,11 @@ public:
             const int x = 42 + (slot % 4) * 148, y = 376 + (slot / 4) * 136;
             labels[i].setBounds(x, y, 120, 20); knobs[i].setBounds(x, y + 20, 120, 104);
         }
-        open.setVisible(tab == 0); play.setVisible(tab == 0);
-        source.setVisible(tab == 0); list.setVisible(tab == 1); learn.setVisible(tab != 1); save.setVisible(tab == 1); load.setVisible(tab == 1);
+        if (panelOpen == 0)
+        {
+            open.setVisible(tab == 0); play.setVisible(tab == 0);
+            source.setVisible(tab == 0); list.setVisible(tab == 1); learn.setVisible(tab != 1); save.setVisible(tab == 1); load.setVisible(tab == 1);
+        }
     }
 private:
     void choose(const String& pattern, bool saving, std::function<void(File)> done)
