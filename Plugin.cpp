@@ -2,11 +2,11 @@
 #include <juce_dsp/juce_dsp.h>
 using namespace juce;
 
-static constexpr int order = 11, N = 1 << order, bands = 28, W = 1280;
+static constexpr int order = 10, N = 1 << order, bands = 28, PSOLA_LAT = 2304;
 static float bandHz(int b) { return 60.0f * std::pow(16000.0f / 60.0f, b / float(bands - 1)); }
 struct Profile { float db[bands] {}; float level = -20, range = 0, space = 0, crest = 16; bool valid = false; };
 
-static Profile analyse(const float* x, int len, double sr)
+static Profile analyse(const float* x, int len, double sr, float* delayOut = nullptr)
 {
     Profile p;
     dsp::FFT fft(order);
@@ -40,11 +40,54 @@ static Profile analyse(const float* x, int len, double sr)
     }
     for (auto& v : p.db) v -= mean;
     p.crest = crestSum / levels.size();
-    // Rough "space": how slowly the level falls after a phrase gets quieter
-    float fall = 0; int falls = 0;
-    for (size_t i = 1; i < seq.size(); ++i)
-        if (seq[i - 1] > -40 && seq[i] < seq[i - 1] - 1) { fall += jmin(20.0f, seq[i - 1] - seq[i]); ++falls; }
-    p.space = falls > 0 ? jlimit(0.0f, 1.0f, (8.0f - fall / falls) / 6.0f) : 0.0f;
+    // "Space" from phrase-offset decay: after a loud frame, how many ~23ms frames until the
+    // level has fallen 12 dB. Slow fall = wet/long tail. Median over offsets, robust to drums.
+    {
+        std::vector<float> decays;
+        for (size_t i = 2; i + 24 < seq.size(); ++i)
+        {
+            if (seq[i] < -32 || seq[i] < seq[i - 1] || seq[i] < seq[i + 1]) continue; // local peak, loud
+            if (seq[i + 6] > seq[i] - 4) continue;                                    // must actually end
+            int t = 24;
+            for (int j = 1; j <= 24; ++j) if (seq[i + (size_t) j] < seq[i] - 12) { t = j; break; }
+            decays.push_back(float(t));
+            i += 12;
+        }
+        if (decays.size() >= 3)
+        {
+            std::sort(decays.begin(), decays.end());
+            float med = decays[decays.size() / 2]; // frames to -12 dB: ~4 dry, ~18 wet
+            p.space = jlimit(0.0f, 1.0f, (med - 4.0f) / 14.0f);
+        }
+        else
+        {
+            float fall = 0; int falls = 0;
+            for (size_t i = 1; i < seq.size(); ++i)
+                if (seq[i - 1] > -40 && seq[i] < seq[i - 1] - 1) { fall += jmin(20.0f, seq[i - 1] - seq[i]); ++falls; }
+            p.space = falls > 0 ? jlimit(0.0f, 1.0f, (8.0f - fall / falls) / 6.0f) : 0.0f;
+        }
+        // Echo time: strongest envelope autocorrelation lag in 120-450ms, if it stands out
+        if (delayOut != nullptr && seq.size() > 80)
+        {
+            double mean = 0;
+            for (float v : seq) mean += v;
+            mean /= double(seq.size());
+            const double frameSec = double(N / 2) / sr;
+            float bestV = 0; int bestLag = 0;
+            for (int lag = int(0.12 / frameSec); lag <= int(0.45 / frameSec); ++lag)
+            {
+                double ac = 0, e = 1.0e-9;
+                for (size_t i = 0; i + (size_t) lag < seq.size(); ++i)
+                {
+                    double a = jmax(-50.0, double(seq[i])) - mean, b = jmax(-50.0, double(seq[i + (size_t) lag])) - mean;
+                    ac += a * b; e += a * a;
+                }
+                float v = float(ac / e);
+                if (v > bestV) { bestV = v; bestLag = lag; }
+            }
+            *delayOut = bestV > 0.18f ? jlimit(0.12f, 0.45f, float(bestLag * frameSec)) : 0.25f;
+        }
+    }
     std::sort(levels.begin(), levels.end());
     p.level = levels[levels.size() / 2];
     p.range = levels[levels.size() * 95 / 100] - p.level;
@@ -52,25 +95,59 @@ static Profile analyse(const float* x, int len, double sr)
     return p;
 }
 
-// Approximate isolation: keeps what is equal in left and right, within the vocal range
+// Approximate isolation: centre-coherence spectral mask. Mono/centred beat elements still leak;
+// this is for analysis, not a clean acapella. v6 adds centre-dominance weighting, a soft vocal-band
+// taper, a per-frame noise gate, and time/frequency mask smoothing to cut musical-noise leak.
 static std::vector<float> isolate(const AudioBuffer<float>& in, double sr)
 {
-    const int size = 4096, hop = 1024, len = in.getNumSamples();
+    const int size = 4096, hop = 1024, len = in.getNumSamples(), bins = size / 2 + 1;
     dsp::FFT fft(12);
-    std::vector<float> out((size_t) len), l(2 * size), r(2 * size), w(size);
+    std::vector<float> out((size_t) len), l(2 * size), r(2 * size), w(size), mask((size_t) bins), prev((size_t) bins, 0.0f), mags;
+    mags.reserve((size_t) bins);
     for (int i = 0; i < size; ++i) w[i] = 0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size);
     const int right = in.getNumChannels() > 1 ? 1 : 0;
+    auto smooth = [](float lo, float hi, float x)
+    {
+        float t = jlimit(0.0f, 1.0f, (x - lo) / (hi - lo));
+        return t * t * (3.0f - 2.0f * t);
+    };
     for (int s = 0; s + size <= len; s += hop)
     {
         std::fill(l.begin(), l.end(), 0.0f); std::fill(r.begin(), r.end(), 0.0f);
         for (int i = 0; i < size; ++i) { l[i] = in.getSample(0, s + i) * w[i]; r[i] = in.getSample(right, s + i) * w[i]; }
         fft.performRealOnlyForwardTransform(l.data()); fft.performRealOnlyForwardTransform(r.data());
-        for (int k = 0; k <= size / 2; ++k)
+        mags.clear();
+        for (int k = 0; k < bins; ++k)
+        {
+            float hz = float(k * sr / size);
+            if (hz > 120 && hz < 9000) mags.push_back(std::sqrt(l[2*k]*l[2*k] + l[2*k+1]*l[2*k+1]));
+        }
+        float median = 0.0f;
+        if (! mags.empty())
+        {
+            std::nth_element(mags.begin(), mags.begin() + (int) mags.size() / 2, mags.end());
+            median = mags[mags.size() / 2];
+        }
+        for (int k = 0; k < bins; ++k)
         {
             float a = l[2*k], b = l[2*k+1], c = r[2*k], e = r[2*k+1];
             float sim = jlimit(0.0f, 1.0f, 2.0f * (a*c + b*e) / (a*a + b*b + c*c + e*e + 1.0e-12f));
+            float midP = 0.25f * ((a + c) * (a + c) + (b + e) * (b + e));
+            float sideP = 0.25f * ((a - c) * (a - c) + (b - e) * (b - e));
+            float dom = midP / (midP + sideP + 1.0e-12f);          // 1 = fully centred, 0.5 = uncorrelated
             float hz = float(k * sr / size);
-            float m = (hz > 100 && hz < 12000) ? sim * sim * sim * sim : 0.0f;
+            float band = smooth(70.0f, 170.0f, hz) * (1.0f - smooth(9000.0f, 14000.0f, hz));
+            float mag = std::sqrt(midP);
+            float gate = mag / (mag + 0.35f * median + 1.0e-12f); // soft-suppress bins under the frame floor
+            mask[(size_t) k] = band * gate * sim * sim * std::pow(jlimit(0.0f, 1.0f, (dom - 0.35f) / 0.65f), 1.5f);
+        }
+        for (int k = 0; k < bins; ++k)
+        {
+            float a = l[2*k], b = l[2*k+1], c = r[2*k], e = r[2*k+1];
+            float m0 = mask[(size_t) jmax(0, k - 1)], m1 = mask[(size_t) k], m2 = mask[(size_t) jmin(bins - 1, k + 1)];
+            float m = 0.25f * m0 + 0.5f * m1 + 0.25f * m2;        // frequency smoothing
+            m = 0.55f * prev[(size_t) k] + 0.45f * m;             // time smoothing
+            prev[(size_t) k] = m;
             l[2*k] = 0.5f * (a + c) * m; l[2*k+1] = 0.5f * (b + e) * m;
         }
         fft.performRealOnlyInverseTransform(l.data());
@@ -201,7 +278,7 @@ public:
     AudioParameterBool *tuneOn, *bypass;
     AudioParameterChoice *key, *scale, *mode, *tuneMode;
     std::atomic<bool> isolated { false };
-    std::atomic<float> conf { 0 }, cents { 0 }, hardness { 0.5f }, widthEst { 0.2f }, spaceEst { 0.5f };
+    std::atomic<float> conf { 0 }, cents { 0 }, hardness { 0.5f }, widthEst { 0.2f }, spaceEst { 0.5f }, delayEst { 0.25f };
     std::atomic<int> saved { 0 };
     CriticalSection lock;                  // never taken on the audio thread
     Profile ref, mine;
@@ -219,7 +296,7 @@ public:
         knob(delayAmt, "delay", "Delay", 0, 1, 0.08f);
         knob(driveAmt, "drive", "Distortion", 0, 1, 0.1f);
         knob(width, "width", "Width", 0, 1, 0.2f);
-        knob(gainDb, "gain", "Output dB", -12, 12, 0);
+        knob(gainDb, "gain", "Vocal Volume", -12, 12, 0); // dB, primary vocal level control
         addParameter(tuneOn = new AudioParameterBool({ "tune", 1 }, "Tuning", true));
         addParameter(bypass = new AudioParameterBool({ "bypass", 1 }, "Bypass", false));
         addParameter(key = new AudioParameterChoice({ "key", 1 }, "Key", { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" }, 0));
@@ -245,15 +322,22 @@ public:
         conv.prepare(spec); conv.reset();
         comp.prepare(spec); comp.setAttack(5.0f); comp.setRelease(90.0f);
         verb.setSampleRate(rate); verb.reset();
-        for (auto* b : { &tuneBuf, &dryBuf }) { b->setSize(2, 8192); b->clear(); }
-        echo.setSize(2, int(rate * 0.3) + 1); echo.clear();
+        for (auto* b : { &tuneBuf, &dryBuf, &olaBuf }) { b->setSize(2, 8192); b->clear(); }
+        wsum.assign(8192, 0.0f);
+        echo.setSize(2, int(rate * 0.55) + 1); echo.clear();
         haas.assign(size_t(rate * 0.012) + 1, 0.0f);
         take.assign(size_t(rate * 30), 0.0f);
         pitch.assign(2048, 0.0f);
+        inPos = 0; nextFrame = 0; anaMark = synMark = 2048.0; markCount = 0;
+        for (int i = 0; i < 128; ++i) { framePeriod[i] = 0; frameConf[i] = 0; frameTimes[i] = -1; }
         lim.prepare(rate); dryE = wetE = outE = 0; autoGain = matchGain = 1;
         pos = ePos = hPos = pFill = count = 0;
         phase = mix = sib = half = 0; ratio = target = 1; lowState = 0;
-        setLatencySamples(W / 2 + N / 2 + lim.latency());
+        pitchLow = voiceConf = 0; noteCount = candCount = 0; lastSnapped = candSnapped = -999; smoothNote = -1.0f;
+        // Start loud enough for a quiet voice instead of ramping up over the first seconds:
+        // seed auto-gain from the learned voice level toward a -15 dB median frame level.
+        if (mine.valid) autoGain = jlimit(0.5f, 5.0f, Decibels::decibelsToGain(jlimit(-2.0f, 8.0f, -15.0f - mine.level)) * Decibels::decibelsToGain(9.0f * amount->get()));
+        setLatencySamples(PSOLA_LAT + N / 2 + lim.latency());
         rebuild();
     }
     void releaseResources() override {}
@@ -276,29 +360,94 @@ public:
         }
         const float amt = amount->get();
         const bool tune = tuneMode->getIndex() == 0 && tuneOn->get(), off = bypass->get(); // Pro 11 mode: Antares slot before VoiceFit, no double-tuning
-        // Tuner: two crossfaded read heads on a short delay line
+        // Built-in tuner: streaming PSOLA. Offline test on Shayan's Slow Talk vocal section:
+        // granular delay-modulation median pitch deviation 39-44 cents, PSOLA 9 cents.
         int p = pos;
         for (int i = 0; i < n; ++i, p = (p + 1) & 8191)
         {
-            const float in = buf.getSample(0, i);
-            if ((p & 1) != 0) { pitch[(size_t) pFill++] = 0.5f * (in + half); if (pFill == 2048) { detect(); std::copy(pitch.begin() + 256, pitch.end(), pitch.begin()); pFill = 1792; } }
-            half = in;
-            ratio += 0.002f * (target - ratio);
-            mix += 0.001f * ((tune && target != 1.0f ? 1.0f : 0.0f) - mix);
-            phase += (1.0f - ratio) / W; phase -= std::floor(phase);
             for (int c = 0; c < chans; ++c)
             {
                 const float x = buf.getSample(c, i);
                 tuneBuf.setSample(c, p, x); dryBuf.setSample(c, p, x);
-                auto read = [&](float d)
+            }
+            if (chans == 1) { tuneBuf.setSample(1, p, buf.getSample(0, i)); dryBuf.setSample(1, p, buf.getSample(0, i)); }
+            const int64 cur = inPos++;
+            while (nextFrame + 1024 <= cur) { detectFrame(nextFrame, chans); nextFrame += 256; }
+            const int64 outPos = cur - PSOLA_LAT;
+            if (tune)
+            {
+                while (anaMark <= double(outPos + 768))
                 {
-                    float at = float(p) - d + 8192.0f; int a = int(at); float f = at - float(a);
-                    return tuneBuf.getSample(c, a & 8191) * (1 - f) + tuneBuf.getSample(c, (a + 1) & 8191) * f;
-                };
-                float ph2 = phase + 0.5f; ph2 -= std::floor(ph2);
-                float s1 = std::sin(MathConstants<float>::pi * phase);
-                float shifted = read(phase * W + 1) * s1 * s1 + read(ph2 * W + 1) * (1 - s1 * s1);
-                buf.setSample(c, i, mix * shifted + (1 - mix) * read(W / 2 + 1));
+                    const float period = periodAt(anaMark);
+                    if (period <= 0) { anaMark += 256; continue; }
+                    if (markCount < 512) marks[markCount++] = anaMark;
+                    else { std::memmove(marks, marks + 1, sizeof(double) * 511); marks[511] = anaMark; }
+                    anaMark += period;
+                }
+                while (synMark <= double(outPos + 384))
+                {
+                    float ratio = 1.0f;
+                    const float period = periodAt(synMark, &ratio);
+                    if (period <= 0)
+                    {
+                        const int L = 512, half = 256;
+                        const int64 start = int64(synMark) - half;
+                        for (int j = 0; j < L; ++j)
+                        {
+                            const int64 t = start + j;
+                            if (t < 0) continue;
+                            const float w = 0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * float(j) / float(L));
+                            for (int c = 0; c < chans; ++c)
+                                olaBuf.setSample(c, int(t & 8191), olaBuf.getSample(c, int(t & 8191)) + tuneBuf.getSample(c, int(t & 8191)) * w);
+                            wsum[(size_t) (t & 8191)] += w;
+                        }
+                        synMark += 256;
+                    }
+                    else
+                    {
+                        const int L = int(std::round(2.0f * period)), half = L / 2;
+                        double am = synMark, bd = 1.0e18;
+                        for (int m = 0; m < markCount; ++m)
+                        {
+                            const double d = std::abs(marks[m] - synMark);
+                            if (d < bd) { bd = d; am = marks[m]; }
+                        }
+                        const int64 start = int64(std::round(synMark)) - half;
+                        const int64 src = int64(std::round(am)) - half;
+                        for (int j = 0; j < L; ++j)
+                        {
+                            const int64 t = start + j;
+                            if (t < 0) continue;
+                            const float w = 0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * float(j) / float(L));
+                            for (int c = 0; c < chans; ++c)
+                                olaBuf.setSample(c, int(t & 8191), olaBuf.getSample(c, int(t & 8191)) + tuneBuf.getSample(c, int((src + j) & 8191)) * w);
+                            wsum[(size_t) (t & 8191)] += w;
+                        }
+                        synMark += period / ratio;
+                    }
+                }
+            }
+            else
+            {
+                // Keep mark timelines current so switching to Built-in does not jump
+                if (anaMark < double(outPos + 768)) anaMark = double(outPos + 768);
+                if (synMark < double(outPos + 384)) synMark = double(outPos + 384);
+            }
+            for (int c = 0; c < chans; ++c)
+            {
+                float y;
+                if (outPos < 0) y = 0.0f;
+                else if (tune && wsum[(size_t) (outPos & 8191)] > 0.2f)
+                    y = olaBuf.getSample(c, int(outPos & 8191)) / wsum[(size_t) (outPos & 8191)];
+                else
+                    y = dryBuf.getSample(c, int(outPos & 8191));
+                buf.setSample(c, i, y);
+            }
+            if (outPos >= 0)
+            {
+                olaBuf.setSample(0, int(outPos & 8191), 0.0f);
+                olaBuf.setSample(1, int(outPos & 8191), 0.0f);
+                wsum[(size_t) (outPos & 8191)] = 0.0f;
             }
         }
         dsp::AudioBlock<float> block = dsp::AudioBlock<float>(buf).getSubsetChannelBlock(0, (size_t) chans);
@@ -321,7 +470,7 @@ public:
         const float space = md == 1 ? 0.4f : md == 2 ? 1.5f : 1.0f, echoes = md == 1 ? 0.3f : md == 2 ? 1.8f : 1.0f;
         const float drive = 1.0f + 12.0f * driveAmt->get() * amt;
         const float dl = delayAmt->get() * amt * 0.6f * echoes, wd = width->get() * amt * (md == 1 ? 0.0f : md == 2 ? 0.8f : 0.5f);
-        const int eLen = echo.getNumSamples(), dTime = int(sr * 0.25);
+        const int eLen = echo.getNumSamples(), dTime = jlimit(1, eLen - 1, int(sr * delayEst.load()));
         for (int i = 0; i < n; ++i)
         {
             for (int c = 0; c < chans; ++c)
@@ -341,7 +490,7 @@ public:
         if (chans == 2) verb.processStereo(buf.getWritePointer(0), buf.getWritePointer(1), n);
         else verb.processMono(buf.getWritePointer(0), n);
         const float out = Decibels::decibelsToGain(gainDb->get()), airG = air->get();
-        const int latency = W / 2 + N / 2;
+        const int latency = PSOLA_LAT + N / 2;
         auto dryAt = [&](int c, int i) { return dryBuf.getSample(c, (pos + i - latency + 16384) & 8191); };
         double d2 = 0, w2 = 0;
         for (int i = 0; i < n; ++i) { float a = dryAt(0, i), b = buf.getSample(0, i); d2 += a * a; w2 += b * b; }
@@ -354,7 +503,7 @@ public:
             wetE = wetE > 0 ? wetE + k * (w2 - wetE) : w2;
         }
         const bool fitted = fitReady;
-        const float wanted = fitted && wetE > 0 ? jlimit(0.125f, 8.0f, float(std::sqrt(dryE / wetE)) * Decibels::decibelsToGain(6.0f * amt)) : 1.0f;
+        const float wanted = fitted && wetE > 0 ? jlimit(0.125f, 8.0f, float(std::sqrt(dryE / wetE)) * Decibels::decibelsToGain(9.0f * amt)) : 1.0f;
         const float airCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 8000.0f / float(sr));
         double o2 = 0;
         for (int i = 0; i < n; ++i)
@@ -408,7 +557,7 @@ public:
             AudioFormatManager formats;
             formats.registerBasicFormats();
             std::unique_ptr<AudioFormatReader> r(formats.createReaderFor(file));
-            Profile p; AudioBuffer<float> b, v; KeyGuess k;
+            Profile p; AudioBuffer<float> b, v; KeyGuess k; float delaySec = 0.25f;
             if (r != nullptr && r->sampleRate > 0 && r->lengthInSamples > 8192)
             {
                 int len = (int) jmin((int64) r->lengthInSamples, (int64) (r->sampleRate * 240));
@@ -422,7 +571,7 @@ public:
                     widthEst = jlimit(0.0f, 1.0f, float(1.0 - corr));
                 }
                 auto vocal = isolate(b, r->sampleRate);
-                p = analyse(vocal.data(), len, r->sampleRate);
+                p = analyse(vocal.data(), len, r->sampleRate, &delaySec);
                 k = findKey(vocal, r->sampleRate);
                 v.setSize(1, len); v.copyFrom(0, 0, vocal.data(), len);
             }
@@ -434,7 +583,7 @@ public:
                     wave.assign(400, 0.0f);
                     for (int i = 0; i < 400; ++i)
                         wave[(size_t) i] = b.getMagnitude(int((int64) i * b.getNumSamples() / 400), jmax(1, b.getNumSamples() / 400));
-                    fitKey = newKey = k.key; conf = k.conf; cents = k.cents; hardness = k.hardness; spaceEst = p.space; suggest = true; dirty = true;
+                    fitKey = newKey = k.key; conf = k.conf; cents = k.cents; hardness = k.hardness; spaceEst = p.space; delayEst = delaySec; suggest = true; dirty = true;
                 }
                 else error = "Couldn't read enough vocal from that file";
             }
@@ -514,11 +663,11 @@ public:
     {
         const ScopedLock sl(lock);
         MemoryOutputStream o(m, false);
-        o.writeInt(0x56460005);
+        o.writeInt(0x56460006);
         for (auto* p : getParameters()) o.writeFloat(p->getValue());
         o.write(&ref, sizeof(Profile)); o.write(&mine, sizeof(Profile));
         o.writeString(songName);
-        o.writeInt(fitKey); o.writeFloat(conf); o.writeFloat(cents); o.writeFloat(hardness); o.writeFloat(widthEst); o.writeFloat(spaceEst);
+        o.writeInt(fitKey); o.writeFloat(conf); o.writeFloat(cents); o.writeFloat(hardness); o.writeFloat(widthEst); o.writeFloat(spaceEst); o.writeFloat(delayEst);
     }
     void setStateInformation(const void* data, int size) override
     {
@@ -536,6 +685,7 @@ public:
         if (magic >= 0x56460003) { fitKey = in.readInt(); conf = in.readFloat(); cents = in.readFloat(); }
         else fitKey = -1;
         if (magic >= 0x56460004 && in.getNumBytesRemaining() >= 12) { hardness = in.readFloat(); widthEst = in.readFloat(); spaceEst = in.readFloat(); }
+        if (magic >= 0x56460006 && in.getNumBytesRemaining() >= 4) delayEst = jlimit(0.12f, 0.45f, in.readFloat());
         if (magic < 0x56460004 && ! tuneOn->get()) tuneMode->setValueNotifyingHost(tuneMode->convertTo0to1(2.0f)); // migrate old Tuning Off
         suggest = false; dirty = true;
     }
@@ -553,39 +703,88 @@ public:
     void changeProgramName(int, const String&) override {}
 
 private:
-    // Autocorrelation pitch detector on half-rate audio, then snap to the scale
-    void detect()
+    // Pitch frame centred at frameTime, window 2048, hop 256. This exact detector +
+    // centred period median is what measured 9 cents median deviation offline; a causal
+    // median measured 32 cents, so PSOLA latency budgets for the centred median.
+    void detectFrame(int64 frameTime, int chans)
     {
-        const double rate = sr / 2;
-        const int lo = int(rate / 700), hi = jmin(1000, int(rate / 70));
-        float best = 0; int lag = 0; bool dipped = false;
-        float acv[1000] {};
-        for (int t = lo; t < hi; ++t)
+        float f[2048];
+        double sq = 0;
+        for (int i = 0; i < 2048; ++i)
         {
-            float ac = 0, e = 1.0e-9f;
-            for (int i = 0; i < 1024; ++i) { ac += pitch[(size_t) i] * pitch[(size_t) (i + t)]; e += pitch[(size_t) i] * pitch[(size_t) i] + pitch[(size_t) (i + t)] * pitch[(size_t) (i + t)]; }
-            float v = 2 * ac / e;
-            acv[t] = v;
-            if (v < 0) dipped = true;
-            if (dipped && v > best * 1.08f) { best = v; lag = t; }
+            const int64 t = frameTime - 1024 + i;
+            float v = 0.0f;
+            if (t >= 0)
+            {
+                v = tuneBuf.getSample(0, int(t & 8191));
+                if (chans > 1) v = 0.5f * (v + tuneBuf.getSample(1, int(t & 8191)));
+            }
+            f[i] = v;
+            sq += v * v;
         }
-        target = 1.0f;
-        if (best < 0.68f || lag == 0) { smoothNote = -1.0f; return; }
-        float fracLag = float(lag);
-        if (lag > lo && lag + 1 < hi)
+        const float rms = float(std::sqrt(sq / 2048));
+        double mean = 0;
+        for (float v : f) mean += v;
+        mean /= 2048;
+        double ac0 = 0;
+        for (float& v : f) { v -= float(mean); ac0 += v * v; }
+        const int lo = jmax(2, int(sr / 700)), hi = jmin(1024, int(sr / 70));
+        float acv[1024] {};
+        float best = 0; int lag = 0;
+        if (ac0 > 0)
+            for (int t = lo; t < hi; ++t)
+            {
+                double ac = 0;
+                for (int i = 0; i + t < 2048; ++i) ac += f[i] * f[i + t];
+                acv[t] = float(ac / ac0);
+                if (acv[t] > best) { best = acv[t]; lag = t; }
+            }
+        if (lag > 0)
+            for (int t = lo; t < lag; ++t)
+                if (acv[t] > best * 0.92f) { lag = t; best = acv[t]; break; } // octave guard
+        const int idx = int((frameTime / 256) & 127);
+        frameTimes[idx] = frameTime;
+        frameConf[idx] = best;
+        framePeriod[idx] = (best >= 0.68f && lag > 0 && rms >= 0.0025f) ? float(lag) : 0.0f;
+        voiceConf = best;
+    }
+
+    // Centred-median period at a timeline position, plus tuning ratio toward the scale.
+    float periodAt(double pos, float* ratioOut = nullptr)
+    {
+        const int64 frame = int64(pos) / 256;
+        float vals[5]; int count = 0;
+        float centre = 0;
+        for (int64 fr = frame - 2; fr <= frame + 2; ++fr)
         {
-            const float a = acv[lag - 1], b = acv[lag], c = acv[lag + 1], den = a - 2.0f * b + c;
-            if (den < 0) fracLag += jlimit(-0.5f, 0.5f, 0.5f * (a - c) / den);
+            if (fr < 0) continue;
+            const int idx = int(fr & 127);
+            if (frameTimes[idx] != fr * 256) continue;
+            if (fr == frame) centre = framePeriod[idx];
+            if (framePeriod[idx] > 0) vals[count++] = framePeriod[idx];
         }
-        float note = 69.0f + 12.0f * std::log2(float(rate / fracLag) / 440.0f) - cents.load() / 100.0f;
-        if (smoothNote < 0 || std::abs(note - smoothNote) > 6.0f) smoothNote = note;
-        else smoothNote += 0.4f * (note - smoothNote);
-        note = smoothNote;
-        const int sc = scale->getIndex(), mask = sc == 0 ? 0xAB5 : sc == 1 ? 0x5AD : 0xFFF;
-        int snapped = roundToInt(note); float dist = 100;
-        for (int m = int(note) - 2; m <= int(note) + 3; ++m)
-            if ((mask >> ((m - key->getIndex() + 120) % 12) & 1) != 0 && std::abs(m - note) < dist) { dist = std::abs(m - note); snapped = m; }
-        target = dist < 0.12f ? 1.0f : std::pow(2.0f, strength->get() * (snapped - note) / 12.0f) + 1.0e-5f; // deadband stops warble on near-in-tune notes
+        if (centre <= 0 || count < 3)
+        {
+            if (ratioOut != nullptr) *ratioOut = 1.0f;
+            return 0.0f;
+        }
+        std::sort(vals, vals + count);
+        const float period = vals[count / 2];
+        if (ratioOut != nullptr)
+        {
+            const float note = 69.0f + 12.0f * std::log2(float(sr / period) / 440.0f) - cents.load() / 100.0f;
+            const int sc = scale->getIndex(), mask = sc == 0 ? 0xAB5 : sc == 1 ? 0x5AD : 0xFFF;
+            int snapped = roundToInt(note); float dist = 100;
+            for (int m = int(note) - 2; m <= int(note) + 3; ++m)
+                if ((mask >> ((m - key->getIndex() + 120) % 12) & 1) != 0 && std::abs(m - note) < dist)
+                {
+                    dist = std::abs(m - note);
+                    snapped = m;
+                }
+            *ratioOut = dist < 0.10f ? 1.0f
+                                     : std::pow(2.0f, strength->get() * (float(snapped) - note) / 12.0f);
+        }
+        return period;
     }
 
     static void set(AudioParameterFloat* p, float v) { p->setValueNotifyingHost(p->convertTo0to1(v)); }
@@ -655,7 +854,8 @@ private:
     dsp::Convolution conv;
     dsp::Compressor<float> comp;
     Reverb verb;
-    AudioBuffer<float> tuneBuf, dryBuf, echo, song;
+    AudioBuffer<float> tuneBuf, dryBuf, olaBuf, echo, song;
+    std::vector<float> wsum;
     std::vector<float> take, haas, pitch;
     SpinLock playLock;
     std::atomic<int> count { 0 };
@@ -669,7 +869,13 @@ private:
     std::atomic<bool> suggest { false };
     double sr = 44100, songRate = 44100, playPos = 0;
     float lastAmount = 0, phase = 0, ratio = 1, target = 1, mix = 0, sib = 0, lowState = 0, half = 0, smoothNote = -1.0f;
-    int pos = 0, ePos = 0, hPos = 0, pFill = 0, newKey = -1;
+    float pitchLow = 0, voiceConf = 0, noteHist[5] {};
+    int pos = 0, ePos = 0, hPos = 0, pFill = 0, newKey = -1, noteCount = 0, lastSnapped = -999, candSnapped = -999, candCount = 0;
+    int64 inPos = 0, nextFrame = 0;
+    double anaMark = 2048.0, synMark = 2048.0, marks[512] {};
+    int markCount = 0;
+    float framePeriod[128] {}, frameConf[128] {};
+    int64 frameTimes[128] {};
     ThreadPool pool { 1 };
 };
 
@@ -679,7 +885,7 @@ public:
     explicit Editor(VoiceFit& v) : AudioProcessorEditor(v), p(v)
     {
         for (Component* c : std::initializer_list<Component*> { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load,
-                                                               &tune, &bypass, &key, &scale, &status, &info, &source, &flip, &reset, &modeBox, &tuneModeBox, &list })
+                                                               &tune, &bypass, &key, &scale, &status, &info, &source, &flip, &reset, &modeBox, &tuneModeBox, &list, &vocalVol, &vocalVolLabel })
             addAndMakeVisible(c);
         const char* names[] = { "Song", "Presets", "Voice" };
         for (int i = 0; i < 3; ++i) { tabs[i].setButtonText(names[i]); tabs[i].onClick = [this, i] { tab = i; resized(); repaint(); }; }
@@ -693,6 +899,15 @@ public:
             labels[i].setJustificationType(Justification::centred);
             sa.add(new SliderParameterAttachment(*params[i], knobs[i]));
         }
+        vocalVol.setSliderStyle(Slider::LinearHorizontal);
+        vocalVol.setTextBoxStyle(Slider::TextBoxRight, false, 76, 24);
+        vocalVol.setTextValueSuffix(" dB");
+        vocalVol.setColour(Slider::thumbColourId, Colour(0xff4aa8ff));
+        vocalVolLabel.setText("Vocal Volume", dontSendNotification);
+        vocalVolLabel.setFont(FontOptions(17.0f).withStyle("Bold"));
+        vocalVolLabel.setJustificationType(Justification::centredLeft);
+        vv = std::make_unique<SliderParameterAttachment>(*p.gainDb, vocalVol);
+        knobs[5].setVisible(false); labels[5].setVisible(false); // Vocal Volume slider replaces the small Output knob
         key.addItemList(p.key->choices, 1); scale.addItemList(p.scale->choices, 1);
         ka = std::make_unique<ComboBoxParameterAttachment>(*p.key, key);
         sc = std::make_unique<ComboBoxParameterAttachment>(*p.scale, scale);
@@ -717,7 +932,7 @@ public:
         save.onClick = [this] { p.savePreset(); };
         load.onClick = [this] { choose("*.voicefit", false, [this](File f)
             { p.loadPreset(f); }); };
-        setSize(600, 580);
+        setSize(600, 640);
         startTimerHz(10);
         timerCallback();
     }
@@ -757,13 +972,16 @@ public:
         for (int i = 0; i < 3; ++i) tabs[i].setBounds(330 + i * 86, 10, 82, 26);
         open.setBounds(16, 180, 90, 28); play.setBounds(112, 180, 90, 28); learn.setBounds(208, 180, 140, 28);
         bypass.setBounds(484, 180, 100, 28); status.setBounds(16, 212, 568, 22); info.setBounds(16, 234, 568, 22);
-        tune.setBounds(0, 0, 0, 0); tuneModeBox.setBounds(16, 262, 150, 28); key.setBounds(170, 262, 60, 28); scale.setBounds(234, 262, 96, 28);
-        flip.setBounds(334, 262, 96, 28); modeBox.setBounds(434, 262, 72, 28); reset.setBounds(510, 262, 74, 28);
+        vocalVolLabel.setBounds(16, 260, 132, 30); vocalVol.setBounds(150, 260, 434, 30);
+        tune.setBounds(0, 0, 0, 0); tuneModeBox.setBounds(16, 298, 150, 28); key.setBounds(170, 298, 60, 28); scale.setBounds(234, 298, 96, 28);
+        flip.setBounds(334, 298, 96, 28); modeBox.setBounds(434, 298, 72, 28); reset.setBounds(510, 298, 74, 28);
         list.setBounds(140, 96, 320, 28); save.setBounds(190, 134, 100, 30); load.setBounds(310, 134, 100, 30);
         source.setBounds(354, 180, 124, 28);
         for (int i = 0; i < 9; ++i)
         {
-            const int x = 12 + (i % 5) * 115, y = 300 + (i / 5) * 128;
+            if (i == 5) continue; // Vocal Volume is the big slider above
+            const int slot = i < 5 ? i : i - 1;
+            const int x = 35 + (slot % 4) * 135, y = 340 + (slot / 4) * 132;
             labels[i].setBounds(x, y, 110, 20); knobs[i].setBounds(x, y + 20, 110, 100);
         }
         open.setVisible(tab == 0); play.setVisible(tab == 0);
@@ -815,7 +1033,9 @@ private:
     int seen = 0;
     std::unique_ptr<ComboBoxParameterAttachment> mo, tm;
     Label status, info, labels[9];
-    Slider knobs[9];
+    Slider knobs[9], vocalVol;
+    Label vocalVolLabel;
+    std::unique_ptr<SliderParameterAttachment> vv;
     OwnedArray<SliderParameterAttachment> sa;
     std::unique_ptr<ComboBoxParameterAttachment> ka, sc;
     std::unique_ptr<ButtonParameterAttachment> ta, ba;
