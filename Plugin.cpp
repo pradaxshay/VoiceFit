@@ -2,6 +2,7 @@
 #include <juce_dsp/juce_dsp.h>
 using namespace juce;
 
+// v15: UI no-overlap (opaque panels, header/beat-key spacing) + safe guards.
 // v14: measured fit fixes (shoulder/body/air split, less space/width, loud-frame
 // auto-level, harder Built-in) + safety (non-finite input, fresh-fit panel reset,
 // status clipping, reset()). State/params unchanged from v13; v2-v13 load.
@@ -23,6 +24,8 @@ static void sanitizeProfile(Profile& p)
     p.range = finiteClamp(p.range, 0.0f, 24.0f, 0.0f);
     p.space = finiteClamp(p.space, 0.0f, 1.0f, 0.0f);
     p.crest = finiteClamp(p.crest, 3.0f, 30.0f, 16.0f);
+    bool anyBand = false; for (auto v : p.db) anyBand = anyBand || std::abs(v) > 0.01f;
+    p.valid = p.valid && anyBand; // v15: corrupt zero profile must not claim a fit
 }
 
 static Profile analyse(const float* x, int len, double sr, float* delayOut = nullptr, float* delayConfOut = nullptr)
@@ -1508,7 +1511,7 @@ public:
                 int a = int(playPos);
                 if (a >= song.getNumSamples()) { playing = false; break; }
                 const auto& src = isolated && iso.getNumSamples() > a ? iso : song;
-                for (int c = 0; c < chans; ++c) buf.setSample(c, i, src.getSample(jmin(c, src.getNumChannels() - 1), a) * 0.7f);
+                for (int c = 0; c < chans; ++c) buf.setSample(c, i, jlimit(-0.89f, 0.89f, src.getSample(jmin(c, src.getNumChannels() - 1), a) * 0.7f)); // v15: preview cannot clip host
                 playPos += step;
             }
         }
@@ -1609,6 +1612,7 @@ public:
         { const ScopedLock sl(lock); voice = mine; }
         setStateInformation(m.getData(), (int) m.getSize());
         const ScopedLock sl(lock);
+        { const SpinLock::ScopedLockType pl(playLock); playing = false; song.setSize(0, 0); iso.setSize(0, 0); wave.clear(); } // v15: no stale previous-song preview
         if (voice.valid) { mine = voice; dirty = true; }   // your latest voice wins
     }
     float suggestedStrength() const
@@ -2220,7 +2224,7 @@ public:
         vocalVol.setTextValueSuffix(" dB");
         vocalVol.setColour(Slider::thumbColourId, Colour(0xff4aa8ff));
         vocalVolLabel.setText("Vocal Volume", dontSendNotification);
-        vocalVol.setTooltip("Your vocal level. Above +4 dB it soft-knees: past there raw gain is mostly limiter squash, not loudness. Keep VoiceFit last on the insert with no gain after it (fader/master/render gain after it can still clip a stem over 0 dBTP).");
+        vocalVol.setTooltip("Your vocal level. Above +6 dB it soft-knees: past there raw gain is mostly limiter squash, not loudness. Keep VoiceFit last on the insert with no gain after it (fader/master/render gain after it can still clip a stem over 0 dBTP).");
         vocalVolLabel.setFont(FontOptions(17.0f).withStyle("Bold"));
         vocalVolLabel.setJustificationType(Justification::centredLeft);
         vv = std::make_unique<SliderParameterAttachment>(*p.gainDb, vocalVol);
@@ -2287,7 +2291,7 @@ public:
         // v11 autotune settings panels: two buttons, one overlay panel.
         // Built-in controls drive the engine. Pro 11 panel shows/saves the
         // exact settings to match in Antares (Insert 6 Slot 1) and says so.
-        pro11Btn.setButtonText("Auto-Tune Pro 11 settings");
+        pro11Btn.setButtonText("Pro 11 settings"); // v15: fits button, panel title spells it out
         builtinBtn.setButtonText("Built-in settings");
         pro11Btn.onClick = [this] { setPanel(panelOpen == 1 ? 0 : 1); };
         builtinBtn.onClick = [this] { setPanel(panelOpen == 2 ? 0 : 2); };
@@ -2390,7 +2394,7 @@ public:
             g.setColour(fill); g.fillRoundedRectangle(r, 10.0f);
             g.setColour(edge); g.drawRoundedRectangle(r, 10.0f, 1.0f);
         };
-        panel({ 12.0f, 56.0f, 616.0f, 128.0f }, Colour(0xff14141e), Colour(0xff26263a));
+        panel({ 12.0f, 72.0f, 616.0f, 112.0f }, Colour(0xff14141e), Colour(0xff26263a)); // v15: below settings buttons
         panel({ 12.0f, 222.0f, 616.0f, 52.0f }, Colour(0xff14141e), Colour(0xff26263a));
         panel({ 12.0f, 280.0f, 616.0f, 44.0f }, Colour(0xff101824), Colour(0xff2d7dd2));
         panel({ 12.0f, 368.0f, 616.0f, 280.0f }, Colour(0xff11111a), Colour(0xff22222f));
@@ -2399,7 +2403,7 @@ public:
         if (tab == 0)
         {
             g.setColour(Colour(0xffe8e8f0));
-            g.drawText(p.songName.isEmpty() ? "Drop a song here (vocal isolation is approximate)" : p.songName, 20, 62, 600, 20, Justification::centredLeft);
+            g.drawText(p.songName.isEmpty() ? "Drop a song here (vocal isolation is approximate)" : p.songName, 20, 78, 600, 20, Justification::centredLeft);
             g.setColour(Colour(0xff2a2a3f));
             g.fillRect(20.0f, 134.0f, 600.0f, 1.0f); // waveform centre line
             g.setColour(Colour(0xff4aa8ff));
@@ -2426,14 +2430,14 @@ public:
         }
         if (panelOpen != 0)
         {
-            g.setColour(Colour(0xcc05050a)); g.fillRect(getLocalBounds());
-            Rectangle<float> r { 70.0f, 64.0f, 500.0f, 532.0f };
+            g.setColour(Colour(0xff05050a)); g.fillRect(getLocalBounds()); // v15: fully opaque, nothing draws through
+            Rectangle<float> r { 48.0f, 56.0f, 544.0f, 552.0f };
             g.setColour(Colour(0xff14141e)); g.fillRoundedRectangle(r, 14.0f);
             g.setColour(Colour(0xff4aa8ff)); g.drawRoundedRectangle(r, 14.0f, 1.5f);
             g.setColour(Colours::white); g.setFont(FontOptions(20.0f).withStyle("Bold"));
-            g.drawText(panelOpen == 1 ? "Auto-Tune Pro 11" : "Built-in Auto-Tune", 90, 76, 360, 26, Justification::centredLeft);
+            g.drawText(panelOpen == 1 ? "Auto-Tune Pro 11" : "Built-in Auto-Tune", 72, 70, 380, 28, Justification::centredLeft);
             g.setColour(Colour(0xff4aa8ff)); g.setFont(FontOptions(11.0f).withStyle("Bold"));
-            g.drawText("go listen to pradaxshay rn or else", 90, 102, 360, 14, Justification::centredLeft);
+            g.drawText("go listen to pradaxshay rn or else", 72, 100, 380, 14, Justification::centredLeft);
         }
     }
     void setPanel(int which)
@@ -2447,7 +2451,7 @@ public:
         // v12: main controls must not draw through the settings panel.
         for (Component* c : std::initializer_list<Component*> { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load,
                                                                &bypass, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &status, &info, &source, &flip, &reset, &modeBox, &tuneModeBox, &list, &vocalVol, &vocalVolLabel, &beatKeyLabel,
-                                                               &pro11Btn, &builtinBtn })
+                                                               &pro11Btn, &builtinBtn, &tune })
             c->setVisible(! openPanel);
         for (int i = 0; i < 9; ++i) if (i != 5) { knobs[i].setVisible(! openPanel); labels[i].setVisible(! openPanel); }
         if (which == 1)
@@ -2462,35 +2466,34 @@ public:
     void resized() override
     {
         for (int i = 0; i < 3; ++i) tabs[i].setBounds(356 + i * 90, 12, 86, 28);
-        pro11Btn.setBounds(356, 44, 140, 24); builtinBtn.setBounds(500, 44, 124, 24);
-        panelClose.setBounds(486, 76, 64, 26);
-        panelNote.setBounds(90, 120, 460, 58);
-        panelKeyLabel.setBounds(90, 182, 460, 18);
-        panelKey.setBounds(90, 202, 64, 28); panelScale.setBounds(160, 202, 96, 28);
-        panelVoice.setBounds(262, 202, 140, 28); panelAutoKey.setBounds(408, 202, 142, 28);
+        pro11Btn.setBounds(356, 44, 150, 24); builtinBtn.setBounds(512, 44, 112, 24); // v15: labels fit, no overlap
+        panelClose.setBounds(504, 70, 64, 28);
+        panelNote.setBounds(72, 118, 496, 56);
+        panelKeyLabel.setBounds(72, 178, 496, 18);
+        panelKey.setBounds(72, 198, 72, 30); panelScale.setBounds(152, 198, 104, 30);
+        panelVoice.setBounds(264, 198, 148, 30); panelAutoKey.setBounds(420, 198, 148, 30);
         for (int i = 0; i < 7; ++i)
         {
-            const int y = 244 + i * 48;
-            panelLabels[i].setBounds(90, y, 150, 28);
-            panelSliders[i].setBounds(244, y, 306, 28);
+            const int y = 242 + i * 50;
+            panelLabels[i].setBounds(72, y, 158, 30);
+            panelSliders[i].setBounds(238, y, 330, 30);
         }
         open.setBounds(16, 190, 90, 28); play.setBounds(112, 190, 90, 28); learn.setBounds(208, 190, 140, 28);
         source.setBounds(354, 190, 140, 28); bypass.setBounds(500, 190, 124, 28);
         status.setBounds(16, 226, 608, 22); info.setBounds(16, 248, 608, 22);
         vocalVolLabel.setBounds(20, 286, 132, 32); vocalVol.setBounds(154, 286, 466, 32);
-        tune.setBounds(0, 0, 0, 0); beatKeyLabel.setBounds(164, 326, 200, 16);
-        useSongKeyBtn.setBounds(386, 326, 238, 16);
-        keyDown.setBounds(164, 342, 28, 24); keyVal.setBounds(194, 342, 44, 24); keyUp.setBounds(240, 342, 28, 24);
-        scaleVal.setBounds(272, 342, 72, 24);
-        flip.setBounds(348, 342, 80, 24); modeBox.setBounds(432, 342, 62, 24); reset.setBounds(498, 342, 126, 24);
-        tuneModeBox.setBounds(16, 342, 140, 24);
+        tune.setBounds(0, 0, 0, 0); beatKeyLabel.setBounds(164, 328, 92, 30);
+        keyDown.setBounds(260, 328, 30, 30); keyVal.setBounds(294, 328, 48, 30); keyUp.setBounds(346, 328, 30, 30);
+        scaleVal.setBounds(380, 328, 84, 30); useSongKeyBtn.setBounds(468, 328, 156, 30);
+        tuneModeBox.setBounds(16, 328, 140, 30);
+        flip.setBounds(164, 362, 110, 24); modeBox.setBounds(282, 362, 90, 24); reset.setBounds(498, 362, 126, 24);
         list.setBounds(160, 104, 320, 28); save.setBounds(210, 142, 100, 30); load.setBounds(330, 142, 100, 30);
         for (int i = 0; i < 9; ++i)
         {
             if (i == 5) continue; // Vocal Volume is the big slider above
             const int slot = i < 5 ? i : i - 1;
-            const int x = 42 + (slot % 4) * 148, y = 376 + (slot / 4) * 136;
-            labels[i].setBounds(x, y, 120, 20); knobs[i].setBounds(x, y + 20, 120, 104);
+            const int x = 42 + (slot % 4) * 148, y = 392 + (slot / 4) * 128;
+            labels[i].setBounds(x, y, 120, 18); knobs[i].setBounds(x, y + 18, 120, 92);
         }
         if (panelOpen == 0)
         {

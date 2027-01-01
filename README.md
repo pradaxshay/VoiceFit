@@ -1,4 +1,11 @@
-# VoiceFit v14 (prepared offline, NOT built/installed yet)
+# VoiceFit v15 (offline prep; v14 build #16 staged in Downloads, awaiting UAC install + FL test)
+
+## v15 changes (UI + safe guards, no sound-default change)
+- Settings panels fully opaque; main controls hidden while panel open; header settings buttons no longer overlap waveform panel; beat-key row spaced out. Mock screenshots in your_files/voicefit/voicefit-v15-ui-*-mock.jpg (geometry proof only; real FL screenshot after install).
+- Preview clamp, stale-song preview cleared on preset load, corrupt zero-profile rejected, Vocal Volume tooltip knee +6.
+- acceptance.py: air 7-10k band + pass/fail targets. Do not change sound defaults until v14 FL render measured.
+
+# VoiceFit v14 notes
 
 ## What changed in v14
 
