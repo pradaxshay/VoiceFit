@@ -1,4 +1,4 @@
-# VoiceFit v10
+# VoiceFit v11
 
 ## How to use it (read this first)
 
@@ -43,6 +43,52 @@ preset exactly as it is, put Auto-Tune Pro 11 before VoiceFit (default mode), th
 
 Reset to fit restores Amount 0.50, Vocal Volume 0, and the fitted defaults below. It
 does not touch the beat key.
+
+## What changed in v11
+
+Merge candidates from the Claude v4 comparison (its v4 was based on v3 and is
+not installed; these ideas were re-implemented on v10):
+
+- **Minimum-phase EQ**: cepstral conversion keeps the exact fitted bin
+  magnitudes, puts ~95% of IR energy at sample 0, removes the 512-sample
+  centred-FIR latency and its pre-ringing. Reported latency drops by 512
+  samples (~11.6 ms at 44.1 kHz) in every mode; bypass alignment updated.
+- **Beat-spectrum subtraction**: frames the vocal-dominance weight distrusts
+  (sub/mud-heavy) measure the leaked beat spectrum inside the isolate; their
+  per-band median power is subtracted from the vocal profile (most in
+  sub/mud, least in air, floored at 8% of vocal power). A dry learn take has
+  few such frames, so it self-scales to ~nothing there.
+- **Per-band EQ confidence**: bands whose level swings wildly across vocal
+  frames (hats, 808 harmonics) have their profile deviation shrunk toward
+  neutral, so the match asks less of untrustworthy bands. Folded into the
+  stored profile shape; state/preset format unchanged.
+- **Harder autotune**: Shayan heard v10 as not hard enough. Root cause: the
+  hardness estimator read Nettspend at 0.35 (Tune 0.71, suggested Retune 21).
+  Replaced with a calibrated 4-term estimator (harmonic-sum F0 + spectral
+  top-2 + YIN F0 + plateau): Nettspend now reads hardness ~0.95, Tune ~0.98,
+  suggested Retune 2; a raw vocal reads ~0.05. Built-in retune smoothing is
+  faster, note hysteresis 1-3 cents, correction deadband near zero at hard
+  strength.
+- **Auto-Tune settings panels**: "Auto-Tune Pro 11 settings" and "Built-in
+  settings" buttons open a pro-autotune-style panel (Key, Scale, Retune
+  Speed, Flex Tune, Humanize, Natural Vibrato, Formant, Tracking, Mix,
+  Voice Type, Auto Key). Built-in controls drive the engine directly.
+  Pro 11 panel saves/shows the exact settings to match in Antares
+  (F9 Mixer > Insert 6 > Slot 1) and says plainly that VoiceFit cannot move
+  Antares knobs from Insert 10. The old "Auto-Tune Pro 11" mode button only
+  cycles tuning mode; it never opened Antares.
+- **Interface**: cleaner Chainpull-dark panels, readable bold knob labels,
+  highlighted Vocal Volume panel, bigger window (640x660), and at the top:
+  "go listen to pradaxshay rn or else".
+- **Target-note grain spacing**: Built-in PSOLA synthesis marks advance on a
+  smoothed target-period grid (snap on real note jumps) instead of raw
+  detected-period jitter, so grains stop combing at transitions.
+
+Everything else from v10 is kept: intact usual chain, Pro 11 default with no
+double-tuning, beat key manual/never overwritten, Vocal Volume -12..+12 dB,
+parallel space, post-Air guard, EQ caps, parameter ids/order/ranges for existing controls unchanged; new panel
+parameters are appended with a new state magic (v2-v10 states/presets
+still load with panel defaults).
 
 ## What changed in v10 (from the v9 measurements, `v10-analysis.md`)
 

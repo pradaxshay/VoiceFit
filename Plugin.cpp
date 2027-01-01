@@ -76,6 +76,20 @@ static Profile analyse(const float* x, int len, double sr, float* delayOut = nul
     std::vector<size_t> sel;
     for (size_t f = 0; f < frameDb.size(); ++f) if (frameDb[f] >= gateDb) sel.push_back(f);
     if (sel.size() < 20) { sel.clear(); for (size_t f = 0; f < frameDb.size(); ++f) sel.push_back(f); }
+    // v11 beat-spectrum subtraction: frames the vocal-dominance weight already
+    // distrusts (sub/mud-heavy, vocal-band-light) are a direct measurement of
+    // the leaked beat spectrum inside the isolate. Their per-band median power
+    // is subtracted from the vocal-frame median below, so the fit stops
+    // learning centred 808/kick/snare as if it were vocal tone. A dry learn
+    // take has few such frames, so the subtraction self-scales to ~nothing
+    // there and the match stays like-for-like.
+    std::vector<size_t> beatSel;
+    for (size_t f = 0; f < frameDb.size(); ++f)
+        if (frameW[f] < 0.22f && frameDb[f] >= gateDb - 6.0f) beatSel.push_back(f);
+    const float beatScale = beatSel.size() >= 20
+        ? jlimit(0.0f, 1.0f, float(beatSel.size()) / float(sel.size() + beatSel.size()) / 0.35f)
+        : 0.0f;
+    float bandConf[bands] {};
     float mean = 0;
     for (int b = 0; b < bands; ++b)
     {
@@ -89,12 +103,43 @@ static Profile analyse(const float* x, int len, double sr, float* delayOut = nul
         for (size_t f : sel) { col.push_back({ bandDb[f * (size_t) bands + (size_t) b], frameW[f] }); wSum += frameW[f]; }
         std::sort(col.begin(), col.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
         double acc = 0;
-        float med = col.empty() ? 0.0f : col.back().first;
-        for (const auto& e : col) { acc += e.second; if (acc >= 0.5 * wSum) { med = e.first; break; } }
+        float med = col.empty() ? 0.0f : col.back().first, q25 = med, q75 = med;
+        bool got25 = false, gotMed = false;
+        for (const auto& e : col)
+        {
+            acc += e.second;
+            if (! got25 && acc >= 0.25 * wSum) { q25 = e.first; got25 = true; }
+            if (! gotMed && acc >= 0.5 * wSum) { med = e.first; gotMed = true; }
+            if (acc >= 0.75 * wSum) { q75 = e.first; break; }
+        }
+        // v11 per-band confidence: a band whose level swings wildly across
+        // vocal frames (hats, 808 harmonics, consonant bursts) is not a
+        // trustworthy EQ target. Its profile deviation is shrunk toward
+        // neutral after mean-normalisation, so the match asks less of it.
+        // Stable body/presence bands keep full weight. No Profile layout
+        // change: confidence is folded into the stored shape itself.
+        bandConf[b] = jlimit(0.15f, 1.0f, 1.0f - (q75 - q25) / 24.0f);
+        if (beatScale > 0.0f)
+        {
+            std::vector<float> bcol;
+            bcol.reserve(beatSel.size());
+            for (size_t f : beatSel) bcol.push_back(bandDb[f * (size_t) bands + (size_t) b]);
+            std::sort(bcol.begin(), bcol.end());
+            const float beatMed = bcol[bcol.size() / 2];
+            const float hz = bandHz(b);
+            // Subtract most where centred beat leaks most (sub/mud), least in
+            // the air where the vocal estimate is already thin. Floor at 8%
+            // of vocal power: subtraction can decontaminate, never invent a
+            // hole the EQ then tries to fill with a huge boost.
+            const float alpha = beatScale * (hz < 300.0f ? 0.70f : hz < 1000.0f ? 0.45f
+                                             : hz < 3000.0f ? 0.30f : hz < 7000.0f ? 0.20f : 0.12f);
+            const double pv = std::pow(10.0, med / 10.0), pb = std::pow(10.0, beatMed / 10.0);
+            med = float(10.0 * std::log10(jmax(0.08 * pv, pv - alpha * pb) + 1.0e-12));
+        }
         p.db[b] = med;
         mean += p.db[b] / bands;
     }
-    for (auto& v : p.db) v -= mean;
+    for (int b = 0; b < bands; ++b) p.db[b] = (p.db[b] - mean) * (0.60f + 0.40f * bandConf[b]);
     // Trimmed-mean crest over gated frames: drum transients in the loudest frames
     // and near-silent frames both distort the plain mean v9 used as the (weak)
     // distortion proxy; trimming 10% each end keeps it close to v9 on clean
@@ -507,43 +552,222 @@ static void bassChroma(const AudioBuffer<float>& in, double sr,
     }
 }
 
-// Tuning offset + hardness from the analysis isolate: hard-tuned vocals cluster
-// on semitones (small deviation), natural vocals wander. Estimated character only.
-static void tuningCharacter(const std::vector<float>& x, double sr, float& centsOut, float& hardnessOut)
+// Tuning offset + hardness, v11 calibrated estimator (offline calibration
+// ~/workspace/voicefit-build/v11-hardness/REPORT.md). The v10 all-peaks
+// statistic under-read hard tuning badly (Nettspend hardness 0.34, known
+// Retune-4 stem 0.14) because thousands of noise/formant/beat peaks at
+// uniform deviation swamped the F0 peaks. Four terms now: harmonic-sum F0
+// concentration + spectral top-2 concentration (isolate), YIN F0
+// concentration + plateau fraction (mid channel -- isolate mask artifacts
+// destroy periodicity). Calibrated anchors: Nettspend hardness 0.95
+// (Tune 0.98, suggested Retune 2), Retune-4 stems 0.83, raw vocal 0.05.
+// Estimated character only, never exact Antares settings.
+static void tuningCharacter(const std::vector<float>& x, const AudioBuffer<float>& in, double sr,
+                            float& centsOut, float& hardnessOut)
 {
-    const int size = 8192;
+    centsOut = 0; hardnessOut = 0.5f;
+    const int size = 8192, hop = 1024;
+    if ((int) x.size() < size) return;
+    auto circR = [](double sx, double sy, double w) { return w > 0 ? std::sqrt(sx * sx + sy * sy) / w : 0.0; };
+    auto hLogistic = [](double r) { return 1.0 / (1.0 + std::exp(-(r - 0.48) / 0.14)); };
+
+    // --- HPS F0 + spectral top-2, same FFT frames of the isolate ---
     dsp::FFT fft(13);
     std::vector<float> d((size_t) 2 * size);
-    std::vector<std::pair<float, float>> peaks;
-    for (int s = 0; s + size <= (int) x.size(); s += size / 2)
+    struct HpsFrame { float midi, conf, rms; };
+    std::vector<HpsFrame> hps;
+    double specSx = 0, specSy = 0, specW = 0;
+    std::vector<float> mags((size_t) size / 2 + 1);
+    for (int s = 0; s + size <= (int) x.size(); s += hop)
     {
+        double sq = 0;
         std::fill(d.begin(), d.end(), 0.0f);
         for (int i = 0; i < size; ++i)
-            d[(size_t) i] = x[(size_t) (s + i)] * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size));
+        {
+            const float v = x[(size_t) (s + i)];
+            sq += v * v;
+            d[(size_t) i] = v * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size));
+        }
         fft.performFrequencyOnlyForwardTransform(d.data());
-        for (int k = jmax(2, int(80 * size / sr)); k < int(1760 * size / sr) && k < size / 2; ++k)
-            if (d[(size_t) k] > 1.0f && d[(size_t) k] > d[(size_t) (k - 1)] && d[(size_t) k] >= d[(size_t) (k + 1)])
-            {
-                const float a = std::log(d[(size_t) (k - 1)] + 1.0e-9f), b = std::log(d[(size_t) k]),
-                            c = std::log(d[(size_t) (k + 1)] + 1.0e-9f), den = a - 2 * b + c;
-                const double bin = k + (den < 0 ? 0.5 * (a - c) / den : 0.0);
-                peaks.push_back({ float(69 + 12 * std::log2(bin * sr / size / 440.0)), std::sqrt(d[(size_t) k]) });
-            }
+        for (int k = 0; k <= size / 2; ++k) mags[(size_t) k] = d[(size_t) k];
+        auto interpMag = [&](double hz) -> double
+        {
+            const double bin = hz * size / sr;
+            if (bin < 0 || bin >= size / 2) return 0.0;
+            const int b = int(bin);
+            const double f = bin - b;
+            return mags[(size_t) b] * (1.0 - f) + mags[(size_t) b + 1] * f;
+        };
+        // median magnitude 100-4000 Hz as the scale reference
+        const int refLo = jmax(1, int(100 * size / sr)), refHi = jmin(size / 2, int(4000 * size / sr));
+        std::vector<float> refBand(mags.begin() + refLo, mags.begin() + refHi);
+        std::nth_element(refBand.begin(), refBand.begin() + (int) refBand.size() / 2, refBand.end());
+        const double ref = jmax(1.0e-9f, refBand[refBand.size() / 2]);
+        float bestScore = -1, bestMidi = 60;
+        std::vector<float> scores;
+        scores.reserve(581);
+        for (int ci = 0; ci <= 580; ++ci)
+        {
+            const float midi = 45.0f + 0.05f * ci;
+            const double f0 = 440.0 * std::pow(2.0, (midi - 69.0) / 12.0);
+            double score = 0;
+            for (int k = 1; k <= 6; ++k) score += std::log1p(interpMag(k * f0) / ref) / std::sqrt(double(k));
+            scores.push_back(float(score));
+            if (score > bestScore) { bestScore = float(score); bestMidi = midi; }
+        }
+        std::vector<float> sortedScores = scores;
+        std::nth_element(sortedScores.begin(), sortedScores.begin() + (int) sortedScores.size() / 2, sortedScores.end());
+        const float medScore = jmax(1.0e-9f, sortedScores[sortedScores.size() / 2]);
+        hps.push_back({ bestMidi, bestScore / medScore, float(std::sqrt(sq / size)) });
+        // spectral top-2 peaks 120-600 Hz, mag^2 weight, every 2nd frame
+        if ((s / hop) % 2 == 0)
+        {
+            std::pair<float, float> top[2] = { { 0, 0 }, { 0, 0 } }; // (mag, midi)
+            for (int k = jmax(2, int(120 * size / sr)); k < int(600 * size / sr) && k < size / 2; ++k)
+                if (mags[(size_t) k] > 0 && mags[(size_t) k] > mags[(size_t) k - 1] && mags[(size_t) k] >= mags[(size_t) k + 1])
+                {
+                    const float a = std::log(mags[(size_t) k - 1] + 1.0e-9f), b = std::log(mags[(size_t) k]),
+                                c = std::log(mags[(size_t) k + 1] + 1.0e-9f), den = a - 2 * b + c;
+                    const double bin = k + (den < 0 ? 0.5 * (a - c) / den : 0.0);
+                    const float midi = float(69 + 12 * std::log2(bin * sr / size / 440.0));
+                    if (mags[(size_t) k] > top[0].first) { top[1] = top[0]; top[0] = { mags[(size_t) k], midi }; }
+                    else if (mags[(size_t) k] > top[1].first) top[1] = { mags[(size_t) k], midi };
+                }
+            for (auto& t : top)
+                if (t.first > 0)
+                {
+                    const double w = double(t.first) * t.first;
+                    const double ang = MathConstants<double>::twoPi * t.second;
+                    specSx += w * std::cos(ang); specSy += w * std::sin(ang); specW += w;
+                }
+        }
     }
-    if (peaks.empty()) { centsOut = 0; hardnessOut = 0.5f; return; }
-    float sx = 0, sy = 0;
-    for (auto& p : peaks) { const float a = MathConstants<float>::twoPi * p.first; sx += p.second * std::cos(a); sy += p.second * std::sin(a); }
-    const float offset = std::atan2(sy, sx) / MathConstants<float>::twoPi;
-    double devSum = 0, devWeight = 0;
-    for (auto& p : peaks)
+    if (hps.size() < 30) return;
+    auto medianOf = [](std::vector<float> v)
     {
-        const float w = p.second * (p.first < 72.0f ? 1.0f : p.first < 84.0f ? 0.6f : 0.35f);
-        devSum += w * std::abs(p.first - offset - std::round(p.first - offset));
-        devWeight += w;
+        std::nth_element(v.begin(), v.begin() + (int) v.size() / 2, v.end());
+        return v[v.size() / 2];
+    };
+    std::vector<float> rmsVals, confVals;
+    for (auto& f : hps) { rmsVals.push_back(f.rms); confVals.push_back(f.conf); }
+    const float rmsMed = medianOf(rmsVals), confMed = medianOf(confVals);
+    double hpsSx = 0, hpsSy = 0, hpsW = 0;
+    int hpsGated = 0;
+    for (auto& f : hps)
+        if (f.rms >= rmsMed && f.conf >= confMed)
+        {
+            const double ang = MathConstants<double>::twoPi * f.midi;
+            hpsSx += f.rms * std::cos(ang); hpsSy += f.rms * std::sin(ang); hpsW += f.rms; ++hpsGated;
+        }
+    if (hpsGated < 30) return;
+    const double rHps = circR(hpsSx, hpsSy, hpsW);
+    const double offHps = std::atan2(hpsSy, hpsSx) / MathConstants<double>::twoPi;
+    const double rSpec = circR(specSx, specSy, specW);
+
+    // --- YIN F0 + plateau on the mid channel, HP 120 Hz ---
+    const int len = in.getNumSamples(), right = in.getNumChannels() > 1 ? 1 : 0;
+    std::vector<float> mid((size_t) len);
+    {
+        float hp1 = 0, hp2 = 0;
+        const float coef = 1.0f - std::exp(-MathConstants<float>::twoPi * 120.0f / float(sr));
+        float lp1 = 0, lp2 = 0;
+        for (int i = 0; i < len; ++i)
+        {
+            const float v = 0.5f * (in.getSample(0, i) + in.getSample(right, i));
+            lp1 += coef * (v - lp1); hp1 = v - lp1;
+            lp2 += coef * (hp1 - lp2); hp2 = hp1 - lp2;
+            mid[(size_t) i] = hp2;
+        }
     }
-    const float meanDev = devWeight > 0 ? float(devSum / devWeight) : 0.25f;
-    centsOut = offset * 100.0f;
-    hardnessOut = jlimit(0.0f, 1.0f, 1.0f - meanDev / 0.25f);
+    struct YinFrame { float midi, clarity, rms; int idx; };
+    std::vector<YinFrame> yin;
+    {
+        dsp::FFT yfft(12);
+        std::vector<float> yd(8192), prefix(2049);
+        const int ySize = 2048, yHop = 512;
+        const int lagLo = jmax(2, int(sr / 600)), lagHi = jmin(1024, int(sr / 120));
+        int frameIdx = 0;
+        for (int s = 0; s + ySize <= len; s += yHop, ++frameIdx)
+        {
+            double mean = 0, sq = 0;
+            for (int i = 0; i < ySize; ++i) { mean += mid[(size_t) (s + i)]; }
+            mean /= ySize;
+            std::fill(yd.begin(), yd.end(), 0.0f);
+            prefix[0] = 0;
+            for (int i = 0; i < ySize; ++i)
+            {
+                const float v = mid[(size_t) (s + i)] - float(mean);
+                yd[(size_t) i] = v; sq += v * v;
+                prefix[(size_t) i + 1] = prefix[(size_t) i] + v * v;
+            }
+            yfft.performRealOnlyForwardTransform(yd.data());
+            for (int k = 0; k <= 2048; ++k)
+            {
+                const float re = yd[2 * k], im = yd[2 * k + 1];
+                yd[2 * k] = re * re + im * im; yd[2 * k + 1] = 0;
+            }
+            yfft.performRealOnlyInverseTransform(yd.data()); // autocorrelation in yd[0..]
+            // Difference function + CMND, precomputed once per frame.
+            std::vector<double> cmndVals((size_t) lagHi + 2, 1.0);
+            {
+                double runSum = 0;
+                for (int lag = 1; lag <= lagHi + 1; ++lag)
+                {
+                    const double eL = prefix[(size_t) (ySize - lag)], eR = prefix[(size_t) ySize] - prefix[(size_t) lag];
+                    const double dLag = jmax(0.0, eL + eR - 2.0 * yd[(size_t) lag]);
+                    runSum += dLag;
+                    cmndVals[(size_t) lag] = runSum > 0 ? dLag * lag / runSum : 1.0;
+                }
+            }
+            int bestLag = lagLo; double bestCmnd = 1.0e9;
+            for (int lag = lagLo; lag <= lagHi; ++lag)
+                if (cmndVals[(size_t) lag] < bestCmnd) { bestCmnd = cmndVals[(size_t) lag]; bestLag = lag; }
+            // first local minimum below 0.15 wins over the global minimum
+            for (int lag = lagLo + 1; lag < lagHi; ++lag)
+                if (cmndVals[(size_t) lag] < 0.15 && cmndVals[(size_t) lag] <= cmndVals[(size_t) lag - 1]
+                    && cmndVals[(size_t) lag] <= cmndVals[(size_t) lag + 1])
+                { bestLag = lag; bestCmnd = cmndVals[(size_t) lag]; break; }
+            const double f0 = sr / jmax(1, bestLag);
+            yin.push_back({ float(69 + 12 * std::log2(f0 / 440.0)),
+                            float(jlimit(0.0, 1.0, 1.0 - bestCmnd)),
+                            float(std::sqrt(sq / ySize)), frameIdx });
+        }
+    }
+    double rYin = 0, offYin = 0, plateau = 0;
+    bool yinOk = false;
+    if (! yin.empty())
+    {
+        std::vector<float> yRms;
+        for (auto& f : yin) yRms.push_back(f.rms);
+        const float yRmsMed = medianOf(yRms);
+        double sx = 0, sy = 0, w = 0;
+        int gated = 0, pairs = 0, plateaus = 0, prevIdx = -10;
+        float prevMidi = 0;
+        for (auto& f : yin)
+            if (f.clarity >= 0.70f && f.rms >= yRmsMed)
+            {
+                const double weight = double(f.clarity) * f.rms;
+                const double ang = MathConstants<double>::twoPi * f.midi;
+                sx += weight * std::cos(ang); sy += weight * std::sin(ang); w += weight; ++gated;
+                if (f.idx == prevIdx + 1) { ++pairs; if (std::abs(f.midi - prevMidi) < 0.05f) ++plateaus; }
+                prevIdx = f.idx; prevMidi = f.midi;
+            }
+        yinOk = gated >= 50 && double(gated) / double(yin.size()) >= 0.02;
+        if (yinOk)
+        {
+            rYin = circR(sx, sy, w);
+            offYin = std::atan2(sy, sx) / MathConstants<double>::twoPi;
+            plateau = pairs > 0 ? double(plateaus) / pairs : 0.0;
+        }
+    }
+    const double hPlateau = jlimit(0.0, 1.0, (plateau - 0.32) / 0.43);
+    hardnessOut = float(yinOk
+        ? 0.40 * hLogistic(rHps) + 0.20 * hLogistic(rSpec) + 0.25 * hLogistic(rYin) + 0.15 * hPlateau
+        : (0.40 * hLogistic(rHps) + 0.20 * hLogistic(rSpec)) / 0.60);
+    hardnessOut = jlimit(0.0f, 1.0f, hardnessOut);
+    // Cents offset only from a concentrated track; a soft vocal's offset
+    // estimate is noise that would flatten every note.
+    centsOut = float(jlimit(-12.0, 12.0, (rHps >= 0.35 ? offHps : rYin >= 0.35 ? offYin : 0.0) * 100.0));
 }
 
 // Key from the full mix: 0.9 x L/R-averaged harmonic chroma + 0.1 x bass roots
@@ -564,7 +788,7 @@ static KeyGuess findKey(const AudioBuffer<float>& in, double sr, const std::vect
     if (lsRaw < 1.0e-6f && rsRaw < 1.0e-6f) // silent/too short: no guess at all, not "C Major 0%"
     {
         KeyGuess g; g.key = -1; g.second = -1; g.conf = 0; g.halvesAgree = false;
-        tuningCharacter(vocalAnalysis, sr, g.cents, g.hardness);
+        tuningCharacter(vocalAnalysis, in, sr, g.cents, g.hardness);
         g.cents = finiteClamp(g.cents, -10.0f, 10.0f, 0.0f); // analysis s.6: an unclamped offset estimate can flatten every note
         g.hardness = finiteClamp(g.hardness, 0.0f, 1.0f, 0.5f);
         return g;
@@ -590,7 +814,7 @@ static KeyGuess findKey(const AudioBuffer<float>& in, double sr, const std::vect
     g.key = best; g.second = second;
     g.conf = jlimit(0.0f, 1.0f, (score[best] - secondScore) / 0.15f);
     g.halvesAgree = sameNotes(b1k, best) && sameNotes(b2k, best);
-    tuningCharacter(vocalAnalysis, sr, g.cents, g.hardness);
+    tuningCharacter(vocalAnalysis, in, sr, g.cents, g.hardness);
     g.cents = finiteClamp(g.cents, -10.0f, 10.0f, 0.0f); // analysis s.6: an unclamped offset estimate can flatten every note
     g.hardness = finiteClamp(g.hardness, 0.0f, 1.0f, 0.5f);
     return g;
@@ -661,6 +885,15 @@ public:
     AudioParameterFloat *amount, *reverbAmt, *delayAmt, *driveAmt, *width, *gainDb, *strength, *deess, *air;
     AudioParameterBool *tuneOn, *bypass;
     AudioParameterChoice *key, *scale, *mode, *tuneMode;
+    // v11 autotune-panel controls (appended params, state magic 0x56460011;
+    // older states load with defaults). Built-in panel drives the engine
+    // directly. Pro 11 panel shows/saves the exact settings to match in
+    // Antares on Insert 6 Slot 1 -- VoiceFit on Insert 10 cannot move
+    // Antares knobs, and the panel says so instead of faking it.
+    AudioParameterFloat *retuneSpeed, *flexTune, *humanize, *vibrato, *formant, *tracking, *tuneMix;
+    AudioParameterChoice *voiceType;
+    AudioParameterBool *autoKey;
+    std::atomic<int> fitKeyAtomic { -1 };
     std::atomic<bool> isolated { false };
     std::atomic<float> conf { 0 }, cents { 0 }, hardness { 0.5f }, widthEst { 0.2f }, spaceEst { 0.5f }, delayEst { 0.25f }, brightGap { 0 }, delayConf { 0 };
     std::atomic<int> saved { 0 };
@@ -696,6 +929,15 @@ public:
         knob(air, "air", "Air", 0, 1, 0.20f); // fit/reset sets this from the brightness gap
         addParameter(mode = new AudioParameterChoice({ "mode", 1 }, "Mode", { "Lead", "Double", "Adlib" }, 0));
         addParameter(tuneMode = new AudioParameterChoice({ "tuneMode", 1 }, "Tuning mode", { "Built-in", "Auto-Tune Pro 11", "Off" }, 1)); // Pro 11 is the recommended/default mode
+        knob(retuneSpeed, "retuneSpeed", "Retune Speed", 0, 50, 4);
+        knob(flexTune, "flexTune", "Flex Tune", 0, 100, 0);
+        knob(humanize, "humanize", "Humanize", 0, 100, 0);
+        knob(vibrato, "vibrato", "Natural Vibrato", 0, 100, 0);
+        knob(formant, "formant", "Formant", 0, 200, 100);
+        knob(tracking, "tracking", "Tracking", 0, 100, 50);
+        knob(tuneMix, "tuneMix", "Tune Mix", 0, 100, 100);
+        addParameter(voiceType = new AudioParameterChoice({ "voiceType", 1 }, "Voice Type", { "Soprano", "Alto / Tenor", "Low Male", "Instrument" }, 1));
+        addParameter(autoKey = new AudioParameterBool({ "autoKey", 1 }, "Auto Key", false));
         MemoryBlock m;
         if (folder().getChildFile("voice.bin").loadFileAsData(m) && m.getSize() == sizeof(Profile))
         { m.copyTo(&mine, 0, sizeof(Profile)); sanitizeProfile(mine); }
@@ -742,14 +984,15 @@ public:
         for (int i = 0; i <= 4096; ++i) // grain windows by table lookup, not cos() per sample per grain
             hannTable[(size_t) i] = 0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * float(i) / 4096.0f);
         pitchLow = voiceConf = 0; noteCount = candCount = 0; lastSnapped = candSnapped = -999; smoothNote = -1.0f;
-        smoothLogRatio = 0; lastVoicedPeriod = 0; unvoicedRun = 99;
+        smoothLogRatio = 0; lastVoicedPeriod = 0; unvoicedRun = 99; synSpacing = 0;
         // v8: do NOT seed auto-gain from the learned DRY voice level. On top of the usual
         // chain the input is already loud; a dry-based seed slammed the limiter and pumped.
         // Start at unity (never quieter than the input you already hear) and acquire fast
         // (60 ms slew) only until the first sounding level estimate lands, then go slow.
-        // Latency is constant across tuning modes: PSOLA delay + centred EQ FIR (N/2)
-        // + limiter lookahead. De-ess/comp/drive/reverb/delay/width/air add none.
-        setLatencySamples(PSOLA_LAT + N / 2 + lim.latency());
+        // Latency is constant across tuning modes: PSOLA delay + limiter
+        // lookahead. v11 minimum-phase EQ adds ~0 (was N/2 centred FIR);
+        // de-ess/comp/drive/reverb/delay/width/air add none.
+        setLatencySamples(PSOLA_LAT + lim.latency());
         rebuild();
     }
     void releaseResources() override {}
@@ -795,7 +1038,7 @@ public:
             // periodAt() would look forever at frames that were never detected.
             nextFrame = jmax<int64> (0, (int64 (synMark) - 768) / 256 * 256);
             markCount = 0; lastSnapped = -999; prevPeriod = 0;
-            smoothLogRatio = 0; lastVoicedPeriod = 0; unvoicedRun = 99;
+            smoothLogRatio = 0; lastVoicedPeriod = 0; unvoicedRun = 99; synSpacing = 0;
             olaBuf.clear(); std::fill(wsum.begin(), wsum.end(), 0.0f);
         }
         prevTune = tune;
@@ -859,11 +1102,14 @@ public:
                                 olaBuf.setSample(c, int(t & 8191), olaBuf.getSample(c, int(t & 8191)) + tuneBuf.getSample(c, int(t & 8191)) * w);
                             wsum[(size_t) (t & 8191)] += w;
                         }
-                        synMark += 256;
+                        synMark += 256; synSpacing = 0;
                     }
                     else
                     {
-                        const int L = int(std::round(2.0f * period)), half = L / 2;
+                        // Formant approx: shorter grains = brighter/higher
+                        // formant character, longer = darker. 100 = neutral.
+                        const float formScale = jlimit(0.7f, 1.4f, 100.0f / jmax(20.0f, formant->get()));
+                        const int L = jlimit(64, 4096, int(std::round(2.0f * period * formScale))), half = L / 2;
                         double am = synMark, bd = 1.5 * period; // stale marks from before a gap must not win
                         for (int m = 0; m < markCount; ++m)
                         {
@@ -881,7 +1127,19 @@ public:
                                 olaBuf.setSample(c, int(t & 8191), olaBuf.getSample(c, int(t & 8191)) + tuneBuf.getSample(c, int((src + j) & 8191)) * w);
                             wsum[(size_t) (t & 8191)] += w;
                         }
-                        synMark += period / ratio;
+                        // v11 grain spacing from the TARGET note: period/ratio
+                        // is the target period only if the detected period is
+                        // exact; frame-to-frame period jitter otherwise walks
+                        // the synthesis marks and combs against the analysis
+                        // grains. Smooth the spacing itself (snap on real note
+                        // jumps >18%, glide otherwise) so marks land on a
+                        // steady target grid while correction stays responsive.
+                        const float desiredSpacing = period / ratio;
+                        if (synSpacing <= 0.0f || std::abs(desiredSpacing - synSpacing) > 0.18f * synSpacing)
+                            synSpacing = desiredSpacing;
+                        else
+                            synSpacing += 0.45f * (desiredSpacing - synSpacing);
+                        synMark += synSpacing;
                     }
                 }
             }
@@ -898,8 +1156,10 @@ public:
                 else if (tune)
                 {
                     const float ws = wsum[(size_t) (outPos & 8191)];
-                    y = (olaBuf.getSample(c, int(outPos & 8191))
+                    const float tuned = (olaBuf.getSample(c, int(outPos & 8191))
                          + dryBuf.getSample(c, int(outPos & 8191)) * jmax(0.0f, 0.6f - ws)) / jmax(ws, 0.6f);
+                    const float mixAmt = tuneMix->get() / 100.0f; // Mix 100 = fully tuned
+                    y = tuned * mixAmt + dryBuf.getSample(c, int(outPos & 8191)) * (1.0f - mixAmt);
                 }
                 else
                     y = dryBuf.getSample(c, int(outPos & 8191));
@@ -1062,7 +1322,7 @@ public:
         // always makes it louder; it just stops pretending +12 is +12.
         const float effGainDb = smGainDb <= 4.0f ? smGainDb : 4.0f + (smGainDb - 4.0f) * 0.55f;
         const float out = Decibels::decibelsToGain(effGainDb), airG = airEff;
-        const int latency = PSOLA_LAT + N / 2;
+        const int latency = PSOLA_LAT; // v11 min-phase EQ: no N/2 delay to align against
         auto dryAt = [&](int c, int i) { return dryBuf.getSample(c, (pos + i - latency + 16384) & 8191); };
         double d2 = 0, w2 = 0; // both channels: a panned/doubled vocal must not fool the level
         for (int i = 0; i < n; ++i)
@@ -1231,7 +1491,7 @@ public:
                     wave.assign(400, 0.0f);
                     for (int i = 0; i < 400; ++i)
                         wave[(size_t) i] = b.getMagnitude(int((int64) i * b.getNumSamples() / 400), jmax(1, b.getNumSamples() / 400));
-                    fitKey = k.key; newKey = -1; fitKeyPublic = k.key; // song key display-only until Use song key is pressed
+                    fitKey = k.key; newKey = -1; fitKeyPublic = k.key; fitKeyAtomic = k.key; // song key display-only until Use song key is pressed
                     fitKey2 = k.second; halvesAgree = k.halvesAgree; conf = k.conf; cents = k.cents; hardness = k.hardness; spaceEst = p.space; delayEst = delaySec; delayConf = delayConfFit; suggest = true; dirty = true;
                 }
                 else error = "Couldn't read enough vocal from that file";
@@ -1288,11 +1548,16 @@ public:
         // Analysis s.6: 0.55+0.45*hardness left 22% of every error uncorrected at
         // hardness 0.5 and Built-in measured ~29 cents flat. Hard-character
         // references now fit near-full strength; soft ones stay soft.
-        const float h = hardness.load();
-        return h >= 0.4f ? jlimit(0.88f, 1.0f, 0.82f + 0.18f * h)
-                         : jlimit(0.55f, 0.85f, 0.55f + 0.45f * h);
+        // Calibrated mapping (v11-hardness): Nettspend h~0.95 -> Tune 0.98,
+        // Retune-4 stems h~0.83 -> 0.92, raw h~0.05 -> 0.57.
+        return jlimit(0.55f, 1.0f, 0.55f + 0.45f * hardness.load());
     }
-    int suggestedRetune() const { return jlimit(0, 30, roundToInt(30.0f - 26.0f * hardness.load())); }
+    int suggestedRetune() const
+    {
+        // v11: 30-26h suggested Retune 21 for Nettspend, far softer than the
+        // reference character. Hard underground tuning lives at Retune 0-8.
+        return jlimit(0, 26, roundToInt(26.0f - 25.0f * hardness.load())); // Nettspend -> 2, Retune-4 stems -> 5, raw -> 25
+    }
     // Brightness gap in dB: mean (ref-mine) over 2-12 kHz minus mean over 300-1000 Hz,
     // from the mean-normalised profiles. Positive = reference brighter / less muddy than
     // your learned voice. Caller must hold lock (reads ref/mine).
@@ -1327,6 +1592,7 @@ public:
         // Floor stays real so fitted Air can never run unguarded.
         set(deess, jlimit(0.45f, 0.55f, 0.45f + 0.40f * airFit)); // analysis s.8: sib peaks were +3.6 dB, de-ess must be real
         set(strength, suggestedStrength());
+        set(retuneSpeed, float(suggestedRetune())); // panel + Built-in retune follow the reference hardness
         // Delay amount follows echo evidence (delayConf) and space, in an
         // audible range now that repeats are filtered/ducked/capped.
         set(delayAmt, jlimit(0.08f, 0.22f, 0.08f + 0.07f * spaceEst.load() + 0.09f * delayConf.load())); // audible range; wet is filtered+ducked, capped in process
@@ -1372,7 +1638,7 @@ public:
     {
         const ScopedLock sl(lock);
         MemoryOutputStream o(m, false);
-        o.writeInt(0x56460010); // v10: v9 layout + trailing delayConf; v2-v9 still load
+        o.writeInt(0x56460011); // v11: v10 layout + appended autotune-panel params; v2-v10 still load
         for (auto* p : getParameters()) o.writeFloat(p->getValue());
         o.write(&ref, sizeof(Profile)); o.write(&mine, sizeof(Profile));
         o.writeString(songName);
@@ -1382,7 +1648,7 @@ public:
     {
         MemoryInputStream in(data, (size_t) size, false);
         const int magic = size >= 4 ? in.readInt() : 0;
-        const int count_ = (magic >= 0x56460004 && magic <= 0x56460010) ? 15 : magic == 0x56460003 ? 14 : magic == 0x56460002 ? 10 : 0;
+        const int count_ = magic == 0x56460011 ? 24 : (magic >= 0x56460004 && magic <= 0x56460010) ? 15 : magic == 0x56460003 ? 14 : magic == 0x56460002 ? 10 : 0;
         if (count_ == 0 || size < int(4 + count_ * 4 + 2 * sizeof(Profile)) || size > 1024 * 1024) return;
         for (int i = 0; i < count_; ++i)
         {
@@ -1401,7 +1667,7 @@ public:
         else fitKey = -1;
         if (magic >= 0x56460004 && in.getNumBytesRemaining() >= 12) { hardness = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.5f); widthEst = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.2f); spaceEst = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.5f); }
         if (magic >= 0x56460006 && in.getNumBytesRemaining() >= 4) delayEst = finiteClamp(in.readFloat(), 0.12f, 0.45f, 0.25f);
-        fitKeyPublic = fitKey;
+        fitKeyPublic = fitKey; fitKeyAtomic = fitKey;
         if (magic >= 0x56460007 && in.getNumBytesRemaining() >= 5) { fitKey2 = jlimit(-1, 23, in.readInt()); halvesAgree = in.readBool(); }
         else { fitKey2 = -1; halvesAgree = false; } // old states: gate stays closed, manual key wins
         // v8 trailing field; older states recompute it from the profiles. Loading a state
@@ -1455,7 +1721,12 @@ private:
         mean /= 2048;
         // Exact linear autocorrelation via FFT (zero-padded 4096): same values as the
         // direct O(n^2) sum, a fraction of the CPU. No allocation: acBuf is prepared.
-        const int lo = jmax(2, int(sr / 700)), hi = jmin(1024, int(sr / 70));
+        // Voice Type sets the pitch search range, Tracking the confidence
+        // gates (panel controls, v11). Defaults Alto/Tenor + 50 reproduce v10.
+        const int vt = voiceType->getIndex();
+        const float fHi = vt == 0 ? 900.0f : vt == 2 ? 500.0f : vt == 3 ? 1200.0f : 700.0f;
+        const float fLo = vt == 0 ? 150.0f : vt == 2 ? 50.0f : vt == 3 ? 40.0f : 70.0f;
+        const int lo = jmax(2, int(sr / fHi)), hi = jmin(1024, int(sr / fLo));
         float acv[1024] {};
         float best = 0; int lag = 0;
         if ((int) acBuf.size() >= 8192)
@@ -1488,13 +1759,13 @@ private:
         // stay voiced through confidence dips when the period agrees. Replica:
         // voiced continuity +3pp, deviation unchanged. (Parabolic period
         // interpolation measured worse offline; integer period stays.)
-        const bool enter = best >= 0.68f;
+        const bool enter = best >= 0.80f - 0.0024f * tracking->get(); // Tracking 50 -> 0.68 as v10
         // Stay-voiced may bridge a gap of up to 2 frames (~12 ms: a consonant
         // dip inside a held note) if the period still agrees with the last
         // voiced one; v9 forgot the period after a single unvoiced frame and
         // then demanded the strict enter threshold mid-note.
         const float refPeriod = prevPeriod > 0 ? prevPeriod : (unvoicedRun <= 2 ? lastVoicedPeriod : 0.0f);
-        const bool stay = refPeriod > 0 && best >= 0.55f
+        const bool stay = refPeriod > 0 && best >= 0.67f - 0.0024f * tracking->get()
                        && std::abs(float(lag) - refPeriod) <= 0.08f * refPeriod;
         framePeriod[idx] = ((enter || stay) && lag > 0 && rms >= 0.0025f) ? float(lag) : 0.0f;
         prevPeriod = framePeriod[idx];
@@ -1539,10 +1810,15 @@ private:
             // measured -29c (analysis s.6). Real song tuning offsets are small.
             const float note = 69.0f + 12.0f * std::log2(float(sr / period) / 440.0f)
                              - jlimit(-10.0f, 10.0f, cents.load()) / 100.0f;
-            const int sc = scale->getIndex(), mask = sc == 0 ? 0xAB5 : sc == 1 ? 0x5AD : 0xFFF;
+            // Auto Key (Built-in): only a gated song-key guess may stand in
+            // for the beat key, and only while the toggle is on.
+            const bool useAuto = autoKey->get() && keyGate() && fitKeyAtomic.load() >= 0;
+            const int keyIdx = useAuto ? fitKeyAtomic.load() % 12 : key->getIndex();
+            const int sc = useAuto ? fitKeyAtomic.load() / 12 : scale->getIndex();
+            const int mask = sc == 0 ? 0xAB5 : sc == 1 ? 0x5AD : 0xFFF;
             int snapped = roundToInt(note); float dist = 100;
             for (int m = int(note) - 2; m <= int(note) + 3; ++m)
-                if ((mask >> ((m - key->getIndex() + 120) % 12) & 1) != 0 && std::abs(m - note) < dist)
+                if ((mask >> ((m - keyIdx + 120) % 12) & 1) != 0 && std::abs(m - note) < dist)
                 {
                     dist = std::abs(m - note);
                     snapped = m;
@@ -1551,7 +1827,7 @@ private:
             // clearly closer or a real jump (>2 semitones). 7 cents of hysteresis
             // left a permanent flat residue at hard strength; scale it down as
             // strength rises (3 cents at full strength).
-            const float hyst = 0.03f + 0.04f * (1.0f - strength->get());
+            const float hyst = 0.01f + 0.02f * (1.0f - strength->get()) + 0.0006f * flexTune->get(); // Flex loosens the snap
             if (lastSnapped > -900 && snapped != lastSnapped && std::abs(snapped - lastSnapped) <= 2
                 && std::abs(note - float(lastSnapped)) < dist + hyst)
             {
@@ -1564,14 +1840,18 @@ private:
             // Correction clamped to 1.5 semitones so a stray period estimate
             // cannot yank the grain.
             const float corr = jlimit(-1.5f, 1.5f, float(snapped) - note);
-            const float fadeLo = 0.04f * (1.0f - strength->get());
-            const float fade = jlimit(0.0f, 1.0f, (dist - fadeLo) / (0.04f + 0.04f * (1.0f - strength->get())));
+            const float fadeLo = 0.015f * (1.0f - strength->get()) + 0.0008f * flexTune->get(); // Flex leaves natural pitch near the note
+            const float fade = jlimit(0.0f, 1.0f, (dist - fadeLo) / (0.02f + 0.02f * (1.0f - strength->get())));
             // Smooth the correction in the log domain across synthesis grains:
             // grain spacing (period/ratio) otherwise jumps step-wise at note
             // transitions. Hard strength still lands in ~2-3 grains (~15 ms),
             // soft strength glides. Only synthesis calls (ratioOut) update it.
-            const float targetLog = strength->get() * corr * fade / 12.0f;
-            const float k = 0.35f + 0.40f * strength->get();
+            // Humanize/Vibrato hold back correction (sustained-note character
+            // survives); Retune Speed sets how fast correction lands:
+            // 0 = instant snap, 4 = hard, 20+ = glide.
+            const float holdBack = 1.0f - 0.003f * humanize->get() - 0.004f * vibrato->get();
+            const float targetLog = strength->get() * jlimit(0.2f, 1.0f, holdBack) * corr * fade / 12.0f;
+            const float k = jlimit(0.08f, 1.0f, (1.0f - retuneSpeed->get() / 55.0f) * (0.55f + 0.45f * strength->get()));
             smoothLogRatio += k * (targetLog - smoothLogRatio);
             *ratioOut = std::pow(2.0f, smoothLogRatio);
         }
@@ -1685,10 +1965,17 @@ private:
                 gain[b] = clampGainDb(bandHz(b), 0.25f * lo + 0.5f * raw[b] + 0.25f * hi2) * eqAmt;
             }
         }
-        std::vector<float> d(2 * N);
-        for (int k = 0; k <= N / 2; ++k)
+        // v11 minimum-phase EQ, designed oversampled at M=8192 and truncated
+        // to 1024 taps (2048 above 60 kHz): offline prototype
+        // (v11-proto-minphase) measured dense-grid magnitude error 0.42 dB
+        // max / 0.010 rms in 80 Hz-16 kHz vs 1.92/0.068 for the v10 centred
+        // Hann FIR, ~95% of IR energy at tap 0, and no 512-sample latency or
+        // pre-ringing. Plain N=1024 cepstral design was worse between bins,
+        // hence the oversampled design grid. No window/fade on the IR: a
+        // Hann would zero h[0], which is now the whole filter.
+        constexpr int M = 8192;
+        auto gdbAt = [&](float hz)
         {
-            float hz = jmax(20.0f, float(k * sr / N)); // low floor so the lead HPF reaches DC
             float at = jlimit(0.0f, bands - 1.0f, std::log(hz / 60.0f) / std::log(16000.0f / 60.0f) * (bands - 1));
             int b = jmin(bands - 2, int(at));
             // Clamp again after interpolation so no frequency can exceed its
@@ -1698,18 +1985,47 @@ private:
             {
                 // Lead HPF ~90 Hz, 12 dB/oct, scaled with Amount: sub/leak
                 // under a lead is beat, not voice.
-                const float hpfAmt = eqAmt; // Amount 0 = no fit, HPF included
-                if (hz < 90.0f) gdb -= hpfAmt * jmin(18.0f, 12.0f * std::log2(90.0f / hz));
+                if (hz < 90.0f) gdb -= eqAmt * jmin(18.0f, 12.0f * std::log2(90.0f / hz));
                 // Fizz guard: measured 16k+ share was 25x the reference estimate.
-                if (hz > 14000.0f) gdb -= hpfAmt * jmin(9.0f, 6.0f * std::log2(hz / 14000.0f));
+                if (hz > 14000.0f) gdb -= eqAmt * jmin(9.0f, 6.0f * std::log2(hz / 14000.0f));
             }
-            d[(size_t) (2 * k)] = Decibels::decibelsToGain(ready ? gdb : 0.0f);
+            return ready ? gdb : 0.0f;
+        };
+        std::vector<float> d(2 * M, 0.0f), gainBin(M / 2 + 1);
+        for (int k = 0; k <= M / 2; ++k)
+        {
+            const float hz = jmax(20.0f, float(k * sr / M)); // low floor so the lead HPF reaches DC
+            gainBin[(size_t) k] = jmax(1.0e-4f, Decibels::decibelsToGain(gdbAt(hz)));
+            d[(size_t) (2 * k)] = std::log(gainBin[(size_t) k]);
         }
-        dsp::FFT fft(order);
-        fft.performRealOnlyInverseTransform(d.data());
-        AudioBuffer<float> ir(1, N);
-        for (int i = 0; i < N; ++i)
-            ir.setSample(0, i, d[(size_t) ((i + N / 2) % N)] * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / N)));
+        {
+            // Cepstral minimum phase: log magnitude -> inverse FFT (real
+            // cepstrum) -> lifter [1,2,...,2,1,0...] -> forward FFT
+            // (log H = log gain + j*phi_min) -> H = gain*e^{j phi}, magnitude
+            // pinned exactly -> inverse FFT = IR in d[0..M-1]. JUCE scaling:
+            // forward unscaled, inverse 1/M, no extra factor (flat curve
+            // gives an exact delta at tap 0).
+            dsp::FFT fft(13);
+            fft.performRealOnlyInverseTransform(d.data());
+            for (int i = 1; i < M / 2; ++i) d[(size_t) i] *= 2.0f;
+            for (int i = M / 2 + 1; i < M; ++i) d[(size_t) i] = 0.0f;
+            fft.performRealOnlyForwardTransform(d.data());
+            for (int k = 0; k <= M / 2; ++k)
+            {
+                const float phi = (k == 0 || k == M / 2) ? 0.0f : d[(size_t) (2 * k + 1)];
+                d[(size_t) (2 * k)]     = gainBin[(size_t) k] * std::cos(phi);
+                d[(size_t) (2 * k + 1)] = gainBin[(size_t) k] * std::sin(phi);
+            }
+            fft.performRealOnlyInverseTransform(d.data());
+        }
+        const int taps = sr > 60000.0 ? 2048 : N;
+        AudioBuffer<float> ir(1, taps);
+        bool irOk = std::isfinite(d[0]) && std::abs(d[0]) > 1.0e-6f;
+        for (int i = 0; i < taps; ++i)
+        {
+            if (! std::isfinite(d[(size_t) i])) irOk = false;
+            ir.setSample(0, i, irOk ? finiteClamp(d[(size_t) i], -4.0f, 4.0f, 0.0f) : (i == 0 ? 1.0f : 0.0f));
+        }
         conv.loadImpulseResponse(std::move(ir), sr, dsp::Convolution::Stereo::no, dsp::Convolution::Trim::no, dsp::Convolution::Normalise::no);
         // Gentler, higher threshold than v7 (mine.level-2 crushed an already-loud usual
         // chain into mud); ratio capped and scaled by Amount. Auto-level makes up level.
@@ -1746,7 +2062,7 @@ private:
     float inPeakEnv = 0, outPeakEnv = 0, grEnv = 0;
     float smAmt = 0.5f, smAir = 0, smDeess = 0, smDrive = 0, smReverb = 0, smDelay = 0, smWidth = 0, smGainDb = 0;
     float hannTable[4097] {};
-    float smoothLogRatio = 0, lastVoicedPeriod = 0;
+    float smoothLogRatio = 0, lastVoicedPeriod = 0, synSpacing = 0;
     int unvoicedRun = 99;
     bool prevTune = false; // audio thread only: Built-in switch-on backfill
     bool levelAcquired = false; // audio thread only
@@ -1770,7 +2086,8 @@ public:
     explicit Editor(VoiceFit& v) : AudioProcessorEditor(v), p(v)
     {
         for (Component* c : std::initializer_list<Component*> { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load,
-                                                               &tune, &bypass, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &status, &info, &source, &flip, &reset, &modeBox, &tuneModeBox, &list, &vocalVol, &vocalVolLabel, &beatKeyLabel })
+                                                               &tune, &bypass, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &status, &info, &source, &flip, &reset, &modeBox, &tuneModeBox, &list, &vocalVol, &vocalVolLabel, &beatKeyLabel,
+                                                               &pro11Btn, &builtinBtn, &panelClose, &panelKey, &panelScale, &panelVoice, &panelAutoKey, &panelNote, &panelKeyLabel })
             addAndMakeVisible(c);
         const char* names[] = { "Song", "Presets", "Voice" };
         for (int i = 0; i < 3; ++i) { tabs[i].setButtonText(names[i]); tabs[i].onClick = [this, i] { tab = i; resized(); repaint(); }; }
@@ -1822,7 +2139,7 @@ public:
         beatKeyLabel.setFont(FontOptions(13.0f).withStyle("Bold"));
         keyVal.setTooltip("Beat key: set this to your beat with < >. The fitted song key never overwrites this.");
         scaleVal.setTooltip("Beat scale: click to cycle Major / Minor / Chromatic (relative major/minor share notes).");
-        tuneModeBox.setTooltip("Click to cycle tuning mode. Auto-Tune Pro 11: put Pro 11 in the slot before VoiceFit. Built-in: VoiceFit tunes to the beat key.");
+        tuneModeBox.setTooltip("Click to cycle tuning mode. This button does NOT open Auto-Tune. To edit Auto-Tune settings: press F9 for the Mixer, click Insert 6 (your vocal chain), then click Slot 1 Auto-Tune Pro. VoiceFit itself sits on Insert 10.");
         modeBox.setTooltip("Click to cycle Lead, Double (centred, drier) or Adlib (wider, wetter).");
         useSongKeyBtn.setTooltip("Copy the fitted song key into the beat key. Only this button can do that; a fit never does it by itself.");
         list.setTooltip("Saved fit presets, named by song.");
@@ -1853,7 +2170,93 @@ public:
         save.onClick = [this] { p.savePreset(); };
         load.onClick = [this] { choose("*.voicefit", false, [this](File f)
             { p.loadPreset(f); }); };
-        setSize(600, 640);
+        // v11 autotune settings panels: two buttons, one overlay panel.
+        // Built-in controls drive the engine. Pro 11 panel shows/saves the
+        // exact settings to match in Antares (Insert 6 Slot 1) and says so.
+        pro11Btn.setButtonText("Auto-Tune Pro 11 settings");
+        builtinBtn.setButtonText("Built-in settings");
+        pro11Btn.onClick = [this] { setPanel(panelOpen == 1 ? 0 : 1); };
+        builtinBtn.onClick = [this] { setPanel(panelOpen == 2 ? 0 : 2); };
+        panelClose.setButtonText("Close");
+        panelClose.onClick = [this] { setPanel(0); };
+        panelKey.onClick = [stepKey] { stepKey(1); };
+        panelScale.onClick = [this]
+        { p.scale->setValueNotifyingHost(p.scale->convertTo0to1(float((p.scale->getIndex() + 1) % 3))); };
+        panelVoice.onClick = [this]
+        { p.voiceType->setValueNotifyingHost(p.voiceType->convertTo0to1(float((p.voiceType->getIndex() + 1) % 4))); };
+        panelAutoKey.setClickingTogglesState(true);
+        aka = std::make_unique<ButtonParameterAttachment>(*p.autoKey, panelAutoKey);
+        panelKeyLabel.setText("Key / Scale / Voice Type / Auto Key", dontSendNotification);
+        panelNote.setJustificationType(Justification::topLeft);
+        {
+            AudioParameterFloat* pp[] = { p.retuneSpeed, p.flexTune, p.humanize, p.vibrato, p.formant, p.tracking, p.tuneMix };
+            const char* pl[] = { "Retune Speed", "Flex Tune", "Humanize", "Natural Vibrato", "Formant", "Tracking", "Mix" };
+            for (int i = 0; i < 7; ++i)
+            {
+                addAndMakeVisible(panelSliders[i]); addAndMakeVisible(panelLabels[i]);
+                panelSliders[i].setSliderStyle(Slider::LinearHorizontal);
+                panelSliders[i].setTextBoxStyle(Slider::TextBoxRight, false, 64, 22);
+                panelLabels[i].setText(pl[i], dontSendNotification);
+                panelSa.add(new SliderParameterAttachment(*pp[i], panelSliders[i]));
+            }
+        }
+        setPanel(0);
+        // v11 interface: Chainpull-dark panels, one accent colour, readable
+        // knobs, Vocal Volume impossible to miss. Layout only: every control,
+        // parameter and behaviour is unchanged from v10.
+        for (auto* b : { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load, &source,
+                         &flip, &reset, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &modeBox, &tuneModeBox,
+                         &pro11Btn, &builtinBtn, &panelClose, &panelKey, &panelScale, &panelVoice, &panelAutoKey })
+        {
+            b->setColour(TextButton::buttonColourId, Colour(0xff1d1d28));
+            b->setColour(TextButton::textColourOffId, Colour(0xffe8e8f0));
+            b->setColour(TextButton::buttonOnColourId, Colour(0xff2d7dd2));
+        }
+        bypass.setColour(TextButton::buttonColourId, Colour(0xff1d1d28));
+        bypass.setColour(TextButton::textColourOffId, Colour(0xffe8e8f0));
+        for (int i = 0; i < 9; ++i)
+        {
+            knobs[i].setColour(Slider::rotarySliderFillColourId, Colour(0xff4aa8ff));
+            knobs[i].setColour(Slider::rotarySliderOutlineColourId, Colour(0xff33334a));
+            knobs[i].setColour(Slider::thumbColourId, Colours::white);
+            knobs[i].setColour(Slider::textBoxTextColourId, Colour(0xffe8e8f0));
+            knobs[i].setColour(Slider::textBoxBackgroundColourId, Colour(0xff17171f));
+            knobs[i].setColour(Slider::textBoxOutlineColourId, Colour(0xff33334a));
+            labels[i].setColour(Label::textColourId, Colour(0xffc9c9d8));
+            labels[i].setFont(FontOptions(13.0f).withStyle("Bold"));
+        }
+        vocalVol.setColour(Slider::trackColourId, Colour(0xff4aa8ff));
+        vocalVol.setColour(Slider::backgroundColourId, Colour(0xff26263a));
+        vocalVol.setColour(Slider::textBoxTextColourId, Colours::white);
+        vocalVol.setColour(Slider::textBoxBackgroundColourId, Colour(0xff17171f));
+        vocalVol.setColour(Slider::textBoxOutlineColourId, Colour(0xff4aa8ff));
+        vocalVolLabel.setColour(Label::textColourId, Colours::white);
+        status.setColour(Label::textColourId, Colour(0xffe8e8f0));
+        info.setColour(Label::textColourId, Colour(0xffa9a9c0));
+        status.setFont(FontOptions(13.0f));
+        info.setFont(FontOptions(12.5f));
+        beatKeyLabel.setColour(Label::textColourId, Colour(0xffa9a9c0));
+        list.setColour(ComboBox::backgroundColourId, Colour(0xff1d1d28));
+        list.setColour(ComboBox::textColourId, Colour(0xffe8e8f0));
+        list.setColour(ComboBox::outlineColourId, Colour(0xff33334a));
+        pro11Btn.setColour(TextButton::buttonColourId, Colour(0xff14324f));
+        builtinBtn.setColour(TextButton::buttonColourId, Colour(0xff14324f));
+        panelNote.setColour(Label::textColourId, Colour(0xffc9c9d8));
+        panelNote.setFont(FontOptions(12.5f));
+        panelKeyLabel.setColour(Label::textColourId, Colour(0xffa9a9c0));
+        panelKeyLabel.setFont(FontOptions(12.0f).withStyle("Bold"));
+        for (int i = 0; i < 7; ++i)
+        {
+            panelSliders[i].setColour(Slider::trackColourId, Colour(0xff4aa8ff));
+            panelSliders[i].setColour(Slider::backgroundColourId, Colour(0xff26263a));
+            panelSliders[i].setColour(Slider::thumbColourId, Colours::white);
+            panelSliders[i].setColour(Slider::textBoxTextColourId, Colours::white);
+            panelSliders[i].setColour(Slider::textBoxBackgroundColourId, Colour(0xff17171f));
+            panelSliders[i].setColour(Slider::textBoxOutlineColourId, Colour(0xff33334a));
+            panelLabels[i].setColour(Label::textColourId, Colour(0xffe8e8f0));
+            panelLabels[i].setFont(FontOptions(13.0f).withStyle("Bold"));
+        }
+        setSize(640, 660);
         startTimerHz(10);
         timerCallback();
     }
@@ -1861,53 +2264,114 @@ public:
     void filesDropped(const StringArray& f, int, int) override { if (! f.isEmpty()) p.loadSong(File(f[0])); }
     void paint(Graphics& g) override
     {
-        g.fillAll(Colour(0xff101016));
-        g.setColour(Colours::white); g.setFont(22.0f);
-        g.drawText("VoiceFit", 16, 8, 140, 30, Justification::centredLeft);
+        g.fillAll(Colour(0xff0c0c12));
+        // Header: title + Shayan's tagline at the very top.
+        g.setColour(Colours::white); g.setFont(FontOptions(24.0f).withStyle("Bold"));
+        g.drawText("VoiceFit", 16, 6, 160, 30, Justification::centredLeft);
+        g.setColour(Colour(0xff4aa8ff)); g.setFont(FontOptions(12.0f).withStyle("Bold"));
+        g.drawText("go listen to pradaxshay rn or else", 16, 36, 300, 16, Justification::centredLeft);
+        // Panels behind waveform / status / vocal volume / knobs.
+        auto panel = [&g](Rectangle<float> r, Colour fill, Colour edge)
+        {
+            g.setColour(fill); g.fillRoundedRectangle(r, 10.0f);
+            g.setColour(edge); g.drawRoundedRectangle(r, 10.0f, 1.0f);
+        };
+        panel({ 12.0f, 56.0f, 616.0f, 128.0f }, Colour(0xff14141e), Colour(0xff26263a));
+        panel({ 12.0f, 222.0f, 616.0f, 52.0f }, Colour(0xff14141e), Colour(0xff26263a));
+        panel({ 12.0f, 280.0f, 616.0f, 44.0f }, Colour(0xff101824), Colour(0xff2d7dd2));
+        panel({ 12.0f, 368.0f, 616.0f, 280.0f }, Colour(0xff11111a), Colour(0xff22222f));
         g.setFont(14.0f);
         const ScopedLock sl(p.lock);
         if (tab == 0)
         {
-            g.drawText(p.songName.isEmpty() ? "Drop a song here (vocal isolation is approximate)" : p.songName, 16, 48, 568, 20, Justification::centredLeft);
+            g.setColour(Colour(0xffe8e8f0));
+            g.drawText(p.songName.isEmpty() ? "Drop a song here (vocal isolation is approximate)" : p.songName, 20, 62, 600, 20, Justification::centredLeft);
+            g.setColour(Colour(0xff2a2a3f));
+            g.fillRect(20.0f, 134.0f, 600.0f, 1.0f); // waveform centre line
             g.setColour(Colour(0xff4aa8ff));
             for (size_t i = 0; i < p.wave.size(); ++i)
-                g.fillRect(16.0f + float(i) * 1.42f, 120.0f - p.wave[i] * 45.0f, 1.0f, p.wave[i] * 90.0f + 1.0f);
+                g.fillRect(20.0f + float(i) * 1.50f, 134.0f - p.wave[i] * 42.0f, 1.0f, p.wave[i] * 84.0f + 1.0f);
         }
         else if (tab == 1)
-            g.drawText("Presets save themselves by song name after a fit. Save updates this one.", 16, 60, 568, 30, Justification::centred);
+        {
+            g.setColour(Colour(0xffe8e8f0));
+            g.drawText("Presets save themselves by song name after a fit. Save updates this one.", 20, 72, 600, 30, Justification::centred);
+        }
         else
         {
+            g.setColour(Colour(0xffe8e8f0));
             g.drawText(p.mine.valid ? "Your voice, low to high. Level " + String(p.mine.level, 1) + " dB, range " + String(p.mine.range, 1) + " dB"
-                                    : "Nothing learned yet", 16, 48, 568, 20, Justification::centredLeft);
+                                    : "Nothing learned yet", 20, 62, 600, 20, Justification::centredLeft);
             g.setColour(Colour(0xff4aa8ff));
             if (p.mine.valid)
                 for (int b = 0; b < bands; ++b)
                 {
-                    float h = jlimit(2.0f, 90.0f, 45.0f + p.mine.db[b] * 1.5f);
-                    g.fillRect(20.0f + b * 20.0f, 170.0f - h, 14.0f, h);
+                    float h = jlimit(2.0f, 84.0f, 42.0f + p.mine.db[b] * 1.4f);
+                    g.fillRect(24.0f + b * 21.5f, 176.0f - h, 15.0f, h);
                 }
         }
     }
+        if (panelOpen != 0)
+        {
+            g.setColour(Colour(0xcc05050a)); g.fillRect(getLocalBounds());
+            Rectangle<float> r { 70.0f, 64.0f, 500.0f, 532.0f };
+            g.setColour(Colour(0xff14141e)); g.fillRoundedRectangle(r, 14.0f);
+            g.setColour(Colour(0xff4aa8ff)); g.drawRoundedRectangle(r, 14.0f, 1.5f);
+            g.setColour(Colours::white); g.setFont(FontOptions(20.0f).withStyle("Bold"));
+            g.drawText(panelOpen == 1 ? "Auto-Tune Pro 11" : "Built-in Auto-Tune", 90, 76, 360, 26, Justification::centredLeft);
+            g.setColour(Colour(0xff4aa8ff)); g.setFont(FontOptions(11.0f).withStyle("Bold"));
+            g.drawText("go listen to pradaxshay rn or else", 90, 102, 360, 14, Justification::centredLeft);
+        }
+    }
+    void setPanel(int which)
+    {
+        panelOpen = which;
+        const bool openPanel = which != 0;
+        panelClose.setVisible(openPanel); panelKey.setVisible(openPanel); panelScale.setVisible(openPanel);
+        panelVoice.setVisible(openPanel); panelAutoKey.setVisible(openPanel);
+        panelNote.setVisible(openPanel); panelKeyLabel.setVisible(openPanel);
+        for (int i = 0; i < 7; ++i) { panelSliders[i].setVisible(openPanel); panelLabels[i].setVisible(openPanel); }
+        if (which == 1)
+            panelNote.setText("Match these in Auto-Tune Pro 11: press F9 (Mixer), click Insert 6, then Slot 1 Auto-Tune Pro. "
+                              "VoiceFit cannot move Antares knobs from Insert 10, so this panel saves/shows the exact settings instead of faking it. "
+                              "Suggested Retune from the reference: " + String(p.suggestedRetune()) + " (estimated). Key/Scale below are your beat key.", dontSendNotification);
+        else if (which == 2)
+            panelNote.setText("These controls drive VoiceFit's Built-in tuner directly. Tune Strength is the knob on the main screen; "
+                              "Retune Speed 0-4 = hard snap, 20+ = glide. Best first on a dry vocal.", dontSendNotification);
+        resized(); repaint();
+    }
     void resized() override
     {
-        for (int i = 0; i < 3; ++i) tabs[i].setBounds(330 + i * 86, 10, 82, 26);
-        open.setBounds(16, 180, 90, 28); play.setBounds(112, 180, 90, 28); learn.setBounds(208, 180, 140, 28);
-        bypass.setBounds(484, 180, 100, 28); status.setBounds(16, 212, 568, 22); info.setBounds(16, 234, 568, 22);
-        vocalVolLabel.setBounds(16, 260, 132, 30); vocalVol.setBounds(150, 260, 434, 30);
-        tune.setBounds(0, 0, 0, 0); beatKeyLabel.setBounds(170, 288, 204, 18);
-        useSongKeyBtn.setBounds(380, 286, 204, 20);
-        tuneModeBox.setBounds(16, 308, 150, 26);
-        keyDown.setBounds(170, 308, 28, 26); keyVal.setBounds(200, 308, 52, 26); keyUp.setBounds(254, 308, 28, 26);
-        scaleVal.setBounds(286, 308, 76, 26);
-        flip.setBounds(366, 308, 76, 26); modeBox.setBounds(446, 308, 62, 26); reset.setBounds(512, 308, 72, 26);
-        list.setBounds(140, 96, 320, 28); save.setBounds(190, 134, 100, 30); load.setBounds(310, 134, 100, 30);
-        source.setBounds(354, 180, 124, 28);
+        for (int i = 0; i < 3; ++i) tabs[i].setBounds(356 + i * 90, 12, 86, 28);
+        pro11Btn.setBounds(356, 44, 140, 24); builtinBtn.setBounds(500, 44, 124, 24);
+        panelClose.setBounds(486, 76, 64, 26);
+        panelNote.setBounds(90, 120, 460, 58);
+        panelKeyLabel.setBounds(90, 182, 460, 18);
+        panelKey.setBounds(90, 202, 64, 28); panelScale.setBounds(160, 202, 96, 28);
+        panelVoice.setBounds(262, 202, 140, 28); panelAutoKey.setBounds(408, 202, 142, 28);
+        for (int i = 0; i < 7; ++i)
+        {
+            const int y = 244 + i * 48;
+            panelLabels[i].setBounds(90, y, 150, 28);
+            panelSliders[i].setBounds(244, y, 306, 28);
+        }
+        open.setBounds(16, 190, 90, 28); play.setBounds(112, 190, 90, 28); learn.setBounds(208, 190, 140, 28);
+        source.setBounds(354, 190, 140, 28); bypass.setBounds(500, 190, 124, 28);
+        status.setBounds(16, 226, 608, 22); info.setBounds(16, 248, 608, 22);
+        vocalVolLabel.setBounds(20, 286, 132, 32); vocalVol.setBounds(154, 286, 466, 32);
+        tune.setBounds(0, 0, 0, 0); beatKeyLabel.setBounds(176, 330, 204, 18);
+        useSongKeyBtn.setBounds(386, 328, 238, 20);
+        keyDown.setBounds(176, 328, 28, 26); keyVal.setBounds(206, 328, 52, 26); keyUp.setBounds(260, 328, 28, 26);
+        scaleVal.setBounds(292, 328, 80, 26);
+        flip.setBounds(378, 328, 80, 26); modeBox.setBounds(464, 328, 66, 26); reset.setBounds(536, 328, 88, 26);
+        tuneModeBox.setBounds(16, 328, 154, 26);
+        list.setBounds(160, 104, 320, 28); save.setBounds(210, 142, 100, 30); load.setBounds(330, 142, 100, 30);
         for (int i = 0; i < 9; ++i)
         {
             if (i == 5) continue; // Vocal Volume is the big slider above
             const int slot = i < 5 ? i : i - 1;
-            const int x = 35 + (slot % 4) * 135, y = 340 + (slot / 4) * 132;
-            labels[i].setBounds(x, y, 110, 20); knobs[i].setBounds(x, y + 20, 110, 100);
+            const int x = 42 + (slot % 4) * 148, y = 376 + (slot / 4) * 136;
+            labels[i].setBounds(x, y, 120, 20); knobs[i].setBounds(x, y + 20, 120, 104);
         }
         open.setVisible(tab == 0); play.setVisible(tab == 0);
         source.setVisible(tab == 0); list.setVisible(tab == 1); learn.setVisible(tab != 1); save.setVisible(tab == 1); load.setVisible(tab == 1);
@@ -1950,7 +2414,7 @@ private:
             const String meters = "  |  pk " + String(p.inPeakDb.load(), 0) + "/" + String(p.outPeakDb.load(), 0)
                                 + " dB lim -" + String(p.limGrDb.load(), 1)
                                 + (p.inPeakDb.load() > -0.3f ? " INPUT CLIPPING" : p.limGrDb.load() > 3.0f ? " SQUASHING" : "");
-            info.setText((tmIdx == 1 ? "BEAT KEY: " + beatKey + " (manual)  |  set Pro 11 to this, suggested Retune " + String(p.suggestedRetune()) + " (estimated)"
+            info.setText((tmIdx == 1 ? "BEAT KEY: " + beatKey + " (manual)  |  Edit Auto-Tune: F9 Mixer > Insert 6 > Slot 1  |  suggested Retune " + String(p.suggestedRetune())
                          : tmIdx == 2 ? "BEAT KEY: " + beatKey + " (manual)  |  tuning off"
                          : "BEAT KEY: " + beatKey + " (manual)  |  Built-in: best FIRST on a dry vocal, strength " + String(p.strength->get(), 2)) + meters, dontSendNotification);
             auto setBtn = [](TextButton& b, const String& t) { if (b.getButtonText() != t) b.setButtonText(t); };
@@ -1958,6 +2422,10 @@ private:
             setBtn(scaleVal, p.scale->choices[p.scale->getIndex()]);
             setBtn(modeBox, p.mode->choices[p.mode->getIndex()]);
             setBtn(tuneModeBox, p.tuneMode->choices[p.tuneMode->getIndex()]);
+            setBtn(panelKey, p.key->choices[p.key->getIndex()]);
+            setBtn(panelScale, p.scale->choices[p.scale->getIndex()]);
+            setBtn(panelVoice, p.voiceType->choices[p.voiceType->getIndex()]);
+            setBtn(panelAutoKey, p.autoKey->get() ? "Auto Key: On" : "Auto Key: Off");
             setBtn(useSongKeyBtn, p.fitKeyPublic >= 0
                        ? "Use song key " + VoiceFit::keyName(p.fitKeyPublic) + " (" + String(roundToInt(p.conf.load() * 100)) + "%)"
                        : "Use song key (fit a song first)");
@@ -1969,7 +2437,7 @@ private:
         // paint() only draws static song/voice graphics: repaint on transitions
         // (busy/playing/tab), not 10x/sec forever.
         const bool active = p.busy != 0 || p.playing;
-        if (active || wasActive || tab != lastTab) repaint();
+        if (active || wasActive || tab != lastTab || panelOpen != 0) repaint();
         wasActive = active; lastTab = tab;
     }
     VoiceFit& p;
@@ -1977,6 +2445,12 @@ private:
     bool wasActive = true;
     TextButton tabs[3], open { "Open" }, play, learn, source, flip { "Relative key" }, reset { "Reset to fit" }, save { "Save" }, load { "Load" }, tune, bypass { "Bypass" };
     TextButton keyDown, keyVal, keyUp, scaleVal, modeBox, tuneModeBox, useSongKeyBtn; // steppers/cycles, no popups
+    TextButton pro11Btn, builtinBtn, panelClose, panelKey, panelScale, panelVoice, panelAutoKey;
+    Label panelNote, panelKeyLabel, panelLabels[7];
+    Slider panelSliders[7];
+    OwnedArray<SliderParameterAttachment> panelSa;
+    std::unique_ptr<ButtonParameterAttachment> aka;
+    int panelOpen = 0; // 0 none, 1 Pro 11 settings, 2 Built-in settings
     ComboBox list;
     Array<File> files;
     int seen = 0;
