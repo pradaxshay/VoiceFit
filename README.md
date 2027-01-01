@@ -1,107 +1,122 @@
-# VoiceFit v8
+# VoiceFit v9
 
 ## How to use it (read this first)
 
-VoiceFit is meant to sit **gently on top of your intact usual vocal chain**, as the last
-level-changing effect on the vocal insert — not to replace that chain. Keep your usual
+VoiceFit sits **gently on top of your intact usual vocal chain**, as the last
+level-changing effect on the vocal insert — not replacing that chain. Keep your usual
 preset exactly as it is, put Auto-Tune Pro 11 before VoiceFit (default mode), then:
 
 1. Open/drop the reference song. It fits automatically if your voice is already learned.
 2. **Amount 0.30–0.50** on top of your usual chain (0.50 is the Reset-to-fit default).
    Only go 0.6–0.8 if VoiceFit is the *only* chain on a dry vocal.
 3. **Vocal Volume** (big slider, -12 to +12 dB) is your level control. Auto-level already
-   targets louder than the input (see below); Vocal Volume is on top of that.
-4. **Beat key / Beat scale are manual and always win.** Set them to your beat, and set
-   Pro 11 to the same. The fitted **song key is only a reference estimate** shown in the
-   status line; a fit never overwrites your beat key in Pro 11 or Off mode. In Built-in
-   mode a confident song-key guess (confidence >= 35% *and* both halves of the song agree)
-   may set the beat key — check it against your beat anyway. Your beat key is authoritative.
+   targets louder than the input; Vocal Volume is on top of that.
+4. **BEAT KEY is manual and always wins.** Set it with the `<` `>` steppers to your beat
+   (click the scale button to cycle Major/Minor/Chromatic), and set Pro 11 to the same.
+   A fit **never** changes the beat key — not in Pro 11, not in Built-in, not on Reset,
+   whatever the song-key confidence. The fitted song key is a reference estimate in the
+   status line; the only way it becomes the beat key is you pressing
+   **Use song key … (confidence %)**.
 5. A/B with Bypass (level-matched after a few seconds of singing).
 
-Reset to fit restores: Amount 0.50, Vocal Volume 0, and the fitted defaults below.
-Loading an old preset/project does **not** rewrite its Amount/Air/De-ess to the new
-defaults — press Reset to fit if you want the v8 defaults on an old fit.
+Reset to fit restores Amount 0.50, Vocal Volume 0, and the fitted defaults below. It
+does not touch the beat key. Loading an old preset/project does not rewrite its
+Amount/Air/De-ess to the new defaults — press Reset to fit if you want v9 defaults.
 
-## What changed in v8 (the muddy / dark / quiet / wide fix)
+## What changed in v9
 
-Verified v7 failure: fitted on top of the usual chain it came out quieter, muddier,
-darker and wider than the chain alone (mud 41.8% vs usual 19%, air 0.7% vs the
-reference full mix 7.7%). Causes fixed in code:
+### Harshness guard (v8 overshot presence: 15.4% vs 12.3% reference share)
 
-- **EQ match can no longer add mud or darkness.** No boost at all in 200–500 Hz
-  (cut only, with a -1 dB mud-cut bias), at most +1.5 dB below 200 Hz, and if the
-  reference is brighter than your learned voice the 2–12 kHz match gains have a floor
-  at/above 0 dB (+0.75 dB at 2–4 kHz, +1.5 dB above 4 kHz, before Amount), so the
-  fitted output cannot be darker than the dry input. Presence/air cuts are capped at
-  -3 dB even if a reference is darker. Band gains are smoothed (1-2-1, then final-gain
-  smoothing) and re-clamped after smoothing and after frequency interpolation, so the
-  caps/floors hold at every frequency, not just band centres. This is a guardrail, not
-  an exact copy: a genuinely muddy reference will not be copied into mud.
-- **EQ Amount is sqrt(Amount)** (0.3 → 55% of the match, 0.5 → 71%, 1 → 100%), so a
-  gentle on-top Amount still moves the tone. Reverb/delay/drive/width stay linear in
-  Amount, so they stay gentle at low Amount. That is why the default Amount dropped
-  from 0.76 to **0.50**: at 0.76 the fx and drive were re-processing an already-finished
-  chain; at 0.50 you get most of the EQ, half the fx, and dry+2.5 dB of auto-level.
-- **Auto-level is referenced to the input you actually hear** (your usual chain's
-  output), not to your learned dry take. Fitted target = input + 5×Amount dB
-  (0.3 → +1.5 dB, 0.5 → +2.5 dB, 1 → +5 dB), so at Amount >= 0.3 the fitted vocal is
-  never quieter than its input — without v7's +9×Amount demand, which just crushed
-  into the limiter. A quiet standalone dry take also gets an absolute floor
-  (sounding RMS -18 dBFS). The dry-based auto-gain seed is gone (it slammed the
-  limiter on an already-loud chain); gain starts at unity, acquires fast once
-  (60 ms), then slews slowly (up 1.2 s, down 0.35 s) and **holds through silence** —
-  no pumping between phrases. Limiter ceiling stays -1.5 dBFS with inter-sample peak
-  estimate. Vocal Volume still works in every mode, before the limiter.
-- **Air now comes from the fit.** Reset/fresh fit set Air from the brightness gap
-  (reference-vs-your-voice, 2–12 kHz vs 120–1000 Hz; Air = clamp(0.11 × gap dB, 0, 0.70))
-  instead of 0, and De-ess defaults lower as fitted Air rises
-  (0.45 - 0.40×Air, floor 0.15) so the de-esser stops fighting the air. The de-esser
-  itself is gentler (max cut 0.55 was 0.85, higher threshold, scaled by Amount), and
-  the Air shelf moved from 8 kHz to 6 kHz so it lifts 4–7 kHz presence-air, not just fizz.
-- **Drive / reverb / delay / width defaults are capped gentler** for on-top use, and a
-  fresh fit and Reset to fit now share one defaults function so they cannot diverge:
-  drive estimate capped 0.35 with half the tanh drive (6× was 12×), reverb capped
-  0.27 with a brighter tail and capped wet level, delay capped 0.08, width capped 0.35
-  with a narrower Lead Haas (7 ms, was 12 ms). Lead / Double / Adlib still differ:
-  Double is centred and drier, Adlib wider and wetter (both bounded).
-- **Compressor is gentler**: threshold `clamp(learned level + 4, -20, -10)` dB (was
-  learned level - 2, which crushed an already-loud chain), ratio capped lower and
-  scaled by Amount. Auto-level makes up the level afterwards.
-- **Key display cannot mislead Pro 11 setup.** Parameters renamed Beat key / Beat
-  scale, a "Beat key (manual - wins over song key)" label sits over the combos, the
-  status line says "song key (reference)", and the info line tells you to set Pro 11
-  to the manual beat key. Suggested Retune is an estimated tuning character, not a
-  copied Antares setting. Internal hosting of Antares remains deliberately not done:
-  a hosted-plugin crash would take FL down, and Graph/ARA cannot work nested; the
-  external Pro 11 slot before VoiceFit (or one FL Patcher preset) is the connection.
-- **Combo boxes / controls are keyboard-focusable** with a fixed tab order, mouse-click
-  focus grab, tooltips and titles, for remote/accessibility control.
-- **Built-in tuning**: note hysteresis (keeps the previous scale note unless the new
-  one is >7 cents closer or a real >2-semitone jump) stops grain-to-grain note
-  flipping; unvoiced frames still bypass tuning with a dry grain and clear the held
-  note. Reported latency is unchanged and constant across modes: PSOLA delay + centred
-  EQ FIR (512) + limiter lookahead ≈ 2907 samples (66 ms at 44.1 kHz). FL delay
-  compensation handles playback; live monitoring through VoiceFit will feel delayed.
-- **State format v8** (magic `0x56460008`, same 15 parameters in the same order, plus a
-  trailing brightness-gap float). v2–v7 states and presets load; old states recompute
-  the gap from the saved profiles and keep the key gate behaviour they had. Remembered
-  voice (`voice.bin`) format is unchanged. No allocation or file I/O on the audio
-  thread; short/silent/mono input is guarded (mono: width has no effect, rest works).
+- **Found bug: Air ignored Amount.** Every other effect scaled with Amount, but the
+  Air shelf ran full-strength at Amount 0.35. Air is now `Air × (0.35 + 0.65×Amount)`,
+  like the de-esser.
+- **Fitted Air is smaller**: `clamp(0.07 × brightness gap, 0, 0.45)`, was
+  `clamp(0.11 × gap, 0, 0.70)`. The EQ match already lifts 2–12 kHz toward the
+  reference; Air is only the remainder, not a second full lift on top.
+- **Presence/air EQ boost is capped against the reference**: pre-Amount cap is the
+  measured presence gap (2–7 kHz vs 400 Hz–2 kHz, reference minus your voice) + 1 dB,
+  hard-capped 4.5 dB (air above 7 kHz: gap + 1.5 dB, hard cap 5 dB). v8 allowed
+  7–9 dB. The anti-dark floors stay (a brighter reference still cannot be fitted
+  darker than dry), lowered slightly to +0.5/+1.0 dB. 500 Hz–2 kHz boost caps also
+  tightened (2.5/3.5 dB); mud rules unchanged (no boost 200–500 Hz, cut-only).
+- **De-ess interacts with Air instead of fighting it**: fitted De-ess defaults
+  0.30–0.50 (was down to 0.15), the de-esser threshold drops as effective Air rises,
+  and Air brings a minimum de-ess with it, so Air cannot make the vocal harsh with
+  De-ess at zero. Detector is now stereo with a stereo high band (v8 subtracted
+  channel 0's highs from both channels), fast attack / slower release, and extreme
+  sibilance may cut slightly deeper (cap 0.65 vs 0.55).
+- Drive gentler (5× tanh, was 6×; fitted drive cap 0.30, was 0.35 — crest factor is
+  a weak distortion proxy because leaked mastered beat lowers it), reverb wet cap
+  0.30 and fitted reverb cap 0.25, width cap 0.32, compressor threshold
+  `clamp(learned level + 6, -18, -8)` and ratio cap lower (2.2 term, was 3.0).
+
+### Beat key: no popups, never overridden
+
+- Beat key/scale, Mode and Tuning mode are **stepper/cycle buttons, not ComboBox
+  popups**. A popup is a separate OS window that can fail to open, open off-screen,
+  or be dismissed by a focus change under remote/PC control, and a half-landed popup
+  choice silently changes the key. A stepper click is one deterministic step and the
+  current value is always on the button. Parameters (ids, order, ranges) are
+  unchanged, so host automation and saved projects are unaffected.
+- **A fit never writes the beat key in any mode** (v8 could in Built-in past the
+  confidence gate). Reset does not either. Only the explicit **Use song key** button
+  copies the fitted key, with its confidence printed on the button. The info line
+  always starts `BEAT KEY: F Minor (manual)`. Status now reports halves
+  agree/disagree and weak-guess separately instead of conflating them.
+- A silent/too-short reference now gives *no* song-key guess instead of "C Major 0%".
+
+### Fit accuracy for an arbitrary reference
+
+- **Profile is mean/median blended**: per-band median sounding frame blended 50/50
+  with the mean-power profile, for both reference and learned voice. A few loud
+  808/drum or beat-only intro frames dominate a pure mean and drag the fit
+  muddy/dark; the median is the typical frame.
+- **Isolation adapts to width**: coherence exponent softens coh⁶ → coh⁴ → coh³ when
+  the mix itself is wide (low L/R correlation), so a wide/doubled/adlib reference
+  vocal is not eaten; centred-lead songs keep coh⁶. Makeup gain targets 0.9× mid RMS
+  capped +9 dB (was 0.8×/+6 dB) so a sparse/quiet vocal clears the analysis level
+  gates, but never pushes the isolate peak past 0.99 (clipping would fake a low
+  crest factor and read as distortion that is not there).
+- Mono reference no longer inherits the previous song's width estimate. Reference
+  sample rate/channels are validated. Level/range/crest/space estimates are clamped
+  to sane bounds everywhere they are produced or loaded.
+- Auto-level unchanged in target (input + 5×Amount dB fitted, -18 dBFS RMS floor,
+  hold through silence) but makeup cap is +15.6 dB instead of +18 dB into the limiter.
+
+### Built-in tuning, CPU, safety
+
+- Correction fades in from 4 cents instead of stepping at 10 cents (deadband-edge
+  warble), and is clamped to 1.5 semitones so a stray period estimate cannot yank a
+  grain. Note hysteresis, unvoiced dry-grain bypass and PSOLA are otherwise v8.
+- **Pitch detection only runs in Built-in mode** — Pro 11 (default) no longer pays
+  PSOLA detector CPU. Switching to Built-in backfills the pitch-frame ring from the
+  sample history and clears stale grains, so tuning starts immediately.
+- NaN/inf input can no longer poison the convolution/reverb forever (input and
+  pre-limiter samples are finite-clamped). State/preset/voice loading sanitises
+  every value (NaN parameter → its default, profiles/keys/confidence clamped,
+  oversized state rejected). Amount-drag IR reloads are less frequent. Closing the
+  plugin waits up to 60 s for a running fit instead of freeing under it.
+- **State format v9** (magic `0x56460009`, layout identical to v8). v2–v8 states and
+  presets load; `voice.bin` format unchanged. Latency unchanged and constant across
+  modes: PSOLA delay + centred EQ FIR (512) + limiter lookahead ≈ 2907 samples
+  (66 ms at 44.1 kHz). No allocation or file I/O on the audio thread; mono guarded
+  (width has no effect, rest works).
 
 ## Honest limits
 
-Real: EQ match (with the anti-mud/anti-dark guardrails above), compression, auto-level
-relative to the heard input, Vocal Volume, limiter, matched bypass, remembered voice,
-auto-named presets, Lead/Double/Adlib, tuning-mode selector.
-Approximate: vocal isolation (centred sound only; centred beat elements leak, wide/adlib
-vocals can be eaten — analysis isolation, not a clean acapella), song key and confidence
-(reference estimate only; beat key authoritative), tuning offset/hardness and suggested
-Retune, Built-in autotune quality (judge by ear against Pro 11 mode), and the
-reverb/delay/distortion/de-ess/width/space/echo-time estimates — these are inferred
-from crest/space/width proxies, capped for on-top use, not measured copies of the
-reference chain. Because the learned voice profile is your dry voice, the EQ match is
-"reference vs dry you"; on top of your usual chain the guardrails and low Amount are
-what keep that from double-processing you into mud.
+Real: EQ match (with anti-mud/anti-dark/anti-harsh guardrails), compression,
+auto-level relative to the heard input, Vocal Volume, limiter, matched bypass,
+remembered voice, auto-named presets, Lead/Double/Adlib, tuning-mode selector.
+Approximate: vocal isolation (centred sound; centred beat elements leak, wide/adlib
+vocals can still be eaten — analysis isolation, not a clean acapella), song key and
+confidence (reference estimate only; beat key authoritative), tuning
+offset/hardness and suggested Retune, Built-in autotune quality (judge by ear against
+Pro 11 mode), and the reverb/delay/distortion/de-ess/width/space/echo-time estimates
+— inferred from crest/space/width proxies, capped for on-top use, not measured copies
+of the reference chain. Because the learned voice profile is your dry voice, the EQ
+match is "reference vs dry you"; on top of your usual chain the guardrails and low
+Amount keep that from double-processing you into mud or harshness. The guardrails
+also mean a genuinely muddy or harsh reference will not be copied into mud/harshness.
 Not matched from the song: exact reverb decay, exact delay throws, pitch/formant
 changes, exact Antares settings. Song audio is not saved in presets or projects.
 Relative major/minor share the same notes for tuning.
