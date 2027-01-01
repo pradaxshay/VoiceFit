@@ -1,0 +1,13 @@
+name: Build VoiceFit
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build
+      - run: cmake --build build --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoiceFit-windows-latest
+          path: build/VoiceFit_artefacts/Release/VST3
