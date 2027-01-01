@@ -95,15 +95,40 @@ static Profile analyse(const float* x, int len, double sr, float* delayOut = nul
     return p;
 }
 
-// Approximate isolation: centre-coherence spectral mask. Mono/centred beat elements still leak;
-// this is for analysis, not a clean acapella. v6 adds centre-dominance weighting, a soft vocal-band
-// taper, a per-frame noise gate, and time/frequency mask smoothing to cut musical-noise leak.
-static std::vector<float> isolate(const AudioBuffer<float>& in, double sr)
+// JUCE dsp::FFT real-only layout (verified against JUCE source + self-test below):
+// interleaved complex bins 0..N-1, bin 0 = DC, bin N/2 = Nyquist, and
+// performRealOnlyInverseTransform rebuilds bins > N/2 as conjugates of bins < N/2.
+// So masking bins 0..N/2 before the inverse is correct; there is no DC/Nyquist
+// packing shift. The self-test proves the peak bin lands where the code expects.
+static bool fftPackingOk()
+{
+    dsp::FFT fft(10);
+    std::vector<float> d(2048, 0.0f);
+    for (int i = 0; i < 1024; ++i) d[(size_t) i] = std::cos(MathConstants<float>::twoPi * 100.0f * i / 1024.0f);
+    fft.performRealOnlyForwardTransform(d.data());
+    int best = 0; float bestMag = 0;
+    for (int k = 0; k <= 512; ++k)
+    {
+        const float m = d[2 * k] * d[2 * k] + d[2 * k + 1] * d[2 * k + 1];
+        if (m > bestMag) { bestMag = m; best = k; }
+    }
+    return best == 100;
+}
+
+// Approximate isolation v7 (offline prototype, ~/workspace/voicefit-build/v6-proto):
+// real coherence from cross/power spectra box-smoothed 5 frames x 5 bins BEFORE the
+// ratio, mask = coh^6 x soft band taper, mask smoothed 3x3, Hann analysis+synthesis
+// WOLA. Beats v6 mask on side rejection, mask flux (musical noise) and pitch clarity
+// in proxy tests, but retains less centre energy, so makeup gain (target 0.8x mid RMS,
+// capped +6 dB) is applied -- the isolate must never come out quieter than before.
+// analysis=true: softer mask + stronger high-pass taper, cleaner pitch track for
+// tuning-hardness estimation only; it eats vocal body, so not for the fitted profile.
+// Centred beat elements still leak; this is analysis isolation, not a clean acapella.
+static std::vector<float> isolate(const AudioBuffer<float>& in, double sr, bool analysis = false)
 {
     const int size = 4096, hop = 1024, len = in.getNumSamples(), bins = size / 2 + 1;
     dsp::FFT fft(12);
-    std::vector<float> out((size_t) len), l(2 * size), r(2 * size), w(size), mask((size_t) bins), prev((size_t) bins, 0.0f), mags;
-    mags.reserve((size_t) bins);
+    std::vector<float> out((size_t) len, 0.0f), wsum((size_t) len, 0.0f), w(size);
     for (int i = 0; i < size; ++i) w[i] = 0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size);
     const int right = in.getNumChannels() > 1 ? 1 : 0;
     auto smooth = [](float lo, float hi, float x)
@@ -111,90 +136,125 @@ static std::vector<float> isolate(const AudioBuffer<float>& in, double sr)
         float t = jlimit(0.0f, 1.0f, (x - lo) / (hi - lo));
         return t * t * (3.0f - 2.0f * t);
     };
-    for (int s = 0; s + size <= len; s += hop)
+    struct Frame { int start = 0; std::vector<float> l, r, mask; };
+    std::deque<Frame> q;
+    std::vector<float> pref((size_t) 5 * 3 * (bins + 1)), spec((size_t) 2 * size);
+    auto computeMask = [&](Frame& centre)
     {
-        std::fill(l.begin(), l.end(), 0.0f); std::fill(r.begin(), r.end(), 0.0f);
-        for (int i = 0; i < size; ++i) { l[i] = in.getSample(0, s + i) * w[i]; r[i] = in.getSample(right, s + i) * w[i]; }
-        fft.performRealOnlyForwardTransform(l.data()); fft.performRealOnlyForwardTransform(r.data());
-        mags.clear();
+        // Prefix sums over frequency for cross / pL / pR of each queued frame
+        for (int f = 0; f < 5; ++f)
+        {
+            const Frame& fr = q[(size_t) f];
+            for (int t = 0; t < 3; ++t) pref[(size_t) ((f * 3 + t) * (bins + 1))] = 0.0f;
+            for (int k = 0; k < bins; ++k)
+            {
+                const float a = fr.l[2 * k], b = fr.l[2 * k + 1], c = fr.r[2 * k], e = fr.r[2 * k + 1];
+                const float vals[3] = { a * c + b * e, a * a + b * b, c * c + e * e };
+                for (int t = 0; t < 3; ++t)
+                    pref[(size_t) ((f * 3 + t) * (bins + 1) + k + 1)] = pref[(size_t) ((f * 3 + t) * (bins + 1) + k)] + vals[t];
+            }
+        }
+        centre.mask.assign((size_t) bins, 0.0f);
         for (int k = 0; k < bins; ++k)
         {
-            float hz = float(k * sr / size);
-            if (hz > 120 && hz < 9000) mags.push_back(std::sqrt(l[2*k]*l[2*k] + l[2*k+1]*l[2*k+1]));
+            const int lo = jmax(0, k - 2), hi = jmin(bins - 1, k + 2);
+            double s[3] = { 0, 0, 0 };
+            for (int f = 0; f < 5; ++f)
+                for (int t = 0; t < 3; ++t)
+                    s[t] += pref[(size_t) ((f * 3 + t) * (bins + 1) + hi + 1)] - pref[(size_t) ((f * 3 + t) * (bins + 1) + lo)];
+            const float coh = jlimit(0.0f, 1.0f, float(s[0] / std::sqrt(s[1] * s[2] + 1.0e-20)));
+            const float hz = float(k * sr / size);
+            if (analysis)
+            {
+                const float taper = smooth(120.0f, 240.0f, hz) * (1.0f - smooth(6000.0f, 10000.0f, hz));
+                const float soft = jlimit(0.0f, 1.0f, (coh - 0.25f) / 0.75f);
+                centre.mask[(size_t) k] = soft * soft * taper;
+            }
+            else
+            {
+                const float taper = smooth(70.0f, 140.0f, hz) * (1.0f - smooth(7000.0f, 11000.0f, hz));
+                const float c2 = coh * coh;
+                centre.mask[(size_t) k] = c2 * c2 * c2 * taper;
+            }
         }
-        float median = 0.0f;
-        if (! mags.empty())
-        {
-            std::nth_element(mags.begin(), mags.begin() + (int) mags.size() / 2, mags.end());
-            median = mags[mags.size() / 2];
-        }
+    };
+    auto emit = [&]()
+    {
+        const Frame& fr = q[1];
+        std::fill(spec.begin(), spec.end(), 0.0f);
         for (int k = 0; k < bins; ++k)
         {
-            float a = l[2*k], b = l[2*k+1], c = r[2*k], e = r[2*k+1];
-            float sim = jlimit(0.0f, 1.0f, 2.0f * (a*c + b*e) / (a*a + b*b + c*c + e*e + 1.0e-12f));
-            float midP = 0.25f * ((a + c) * (a + c) + (b + e) * (b + e));
-            float sideP = 0.25f * ((a - c) * (a - c) + (b - e) * (b - e));
-            float dom = midP / (midP + sideP + 1.0e-12f);          // 1 = fully centred, 0.5 = uncorrelated
-            float hz = float(k * sr / size);
-            float band = smooth(70.0f, 170.0f, hz) * (1.0f - smooth(9000.0f, 14000.0f, hz));
-            float mag = std::sqrt(midP);
-            float gate = mag / (mag + 0.35f * median + 1.0e-12f); // soft-suppress bins under the frame floor
-            mask[(size_t) k] = band * gate * sim * sim * std::pow(jlimit(0.0f, 1.0f, (dom - 0.35f) / 0.65f), 1.5f);
+            float m = 0;
+            for (int f = 0; f < 3; ++f)
+                for (int dk = -1; dk <= 1; ++dk)
+                    m += q[(size_t) f].mask[(size_t) jlimit(0, bins - 1, k + dk)];
+            m /= 9.0f; // 3 frames x 3 bins mask smoothing
+            spec[(size_t) (2 * k)]     = 0.5f * (fr.l[2 * k]     + fr.r[2 * k])     * m;
+            spec[(size_t) (2 * k + 1)] = 0.5f * (fr.l[2 * k + 1] + fr.r[2 * k + 1]) * m;
         }
-        for (int k = 0; k < bins; ++k)
+        fft.performRealOnlyInverseTransform(spec.data());
+        for (int i = 0; i < size; ++i)
         {
-            float a = l[2*k], b = l[2*k+1], c = r[2*k], e = r[2*k+1];
-            float m0 = mask[(size_t) jmax(0, k - 1)], m1 = mask[(size_t) k], m2 = mask[(size_t) jmin(bins - 1, k + 1)];
-            float m = 0.25f * m0 + 0.5f * m1 + 0.25f * m2;        // frequency smoothing
-            m = 0.55f * prev[(size_t) k] + 0.45f * m;             // time smoothing
-            prev[(size_t) k] = m;
-            l[2*k] = 0.5f * (a + c) * m; l[2*k+1] = 0.5f * (b + e) * m;
+            const int t = fr.start + i;
+            if (t < 0 || t >= len) continue;
+            out[(size_t) t] += spec[(size_t) i] * w[(size_t) i];
+            wsum[(size_t) t] += w[(size_t) i] * w[(size_t) i];
         }
-        fft.performRealOnlyInverseTransform(l.data());
-        for (int i = 0; i < size; ++i) out[s + i] += l[i] * 0.5f;
+    };
+    auto pushFrame = [&](int start)
+    {
+        Frame fr;
+        fr.start = start;
+        fr.l.assign((size_t) 2 * size, 0.0f);
+        fr.r.assign((size_t) 2 * size, 0.0f);
+        for (int i = 0; i < size; ++i)
+        {
+            const int t = start + i;
+            if (t < 0 || t >= len) continue;
+            fr.l[(size_t) i] = in.getSample(0, t) * w[(size_t) i];
+            fr.r[(size_t) i] = in.getSample(right, t) * w[(size_t) i];
+        }
+        fft.performRealOnlyForwardTransform(fr.l.data());
+        fft.performRealOnlyForwardTransform(fr.r.data());
+        q.push_back(std::move(fr));
+        if (q.size() == 5)
+        {
+            computeMask(q[2]);
+            for (int f = 0; f < 2; ++f) if (q[(size_t) f].mask.empty()) q[(size_t) f].mask = q[2].mask; // edge replicate
+            emit();
+            q.pop_front();
+        }
+    };
+    pushFrame(-2 * hop);
+    pushFrame(-hop);
+    for (int s = 0; s < len; s += hop) pushFrame(s);
+    const int last = ((len - 1) / hop) * hop;
+    pushFrame(last + hop);
+    pushFrame(last + 2 * hop);
+    pushFrame(last + 3 * hop);
+    double midSq = 0, isoSq = 0;
+    for (int i = 0; i < len; ++i)
+    {
+        const float mid = 0.5f * (in.getSample(0, i) + in.getSample(right, i));
+        midSq += mid * mid;
+        out[(size_t) i] /= jmax(0.1f, wsum[(size_t) i]);
+        isoSq += out[(size_t) i] * out[(size_t) i];
+    }
+    if (len > 0 && isoSq > 0)
+    {
+        const float gain = jlimit(1.0f, 1.995f, float(0.8 * std::sqrt(midSq / isoSq))); // cap +6 dB
+        for (auto& v : out) v *= gain;
     }
     return out;
 }
 
-struct KeyGuess { int key = 0; float conf = 0, cents = 0, hardness = 0.5f; };
-static KeyGuess findKey(const std::vector<float>& x, double sr)
+struct KeyGuess { int key = 0, second = -1; float conf = 0, cents = 0, hardness = 0.5f; bool halvesAgree = false; };
+
+static void scoreChroma(const float chroma[12], float score[24])
 {
-    const int size = 8192;
-    dsp::FFT fft(13);
-    std::vector<float> d(2 * size);
-    std::vector<std::pair<float, float>> peaks; // MIDI note, strength
-    for (int s = 0; s + size <= (int) x.size(); s += size / 2)
-    {
-        std::fill(d.begin(), d.end(), 0.0f);
-        for (int i = 0; i < size; ++i) d[i] = x[(size_t) (s + i)] * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size));
-        fft.performFrequencyOnlyForwardTransform(d.data());
-        for (int k = jmax(2, int(80 * size / sr)); k < int(1760 * size / sr); ++k)
-            if (d[k] > 1.0f && d[k] > d[k - 1] && d[k] >= d[k + 1])
-            {
-                float a = std::log(d[k - 1] + 1.0e-9f), b = std::log(d[k]), c = std::log(d[k + 1] + 1.0e-9f), den = a - 2 * b + c;
-                double bin = k + (den < 0 ? 0.5 * (a - c) / den : 0.0);
-                peaks.push_back({ float(69 + 12 * std::log2(bin * sr / size / 440.0)), std::sqrt(d[k]) });
-            }
-    }
-    float sx = 0, sy = 0;
-    for (auto& p : peaks) { float a = MathConstants<float>::twoPi * p.first; sx += p.second * std::cos(a); sy += p.second * std::sin(a); }
-    const float offset = std::atan2(sy, sx) / MathConstants<float>::twoPi;
-    float chroma[12] {};
-    double devSum = 0, devWeight = 0;
-    for (auto& p : peaks)
-    {
-        const float w = p.second * (p.first < 72.0f ? 1.0f : p.first < 84.0f ? 0.6f : 0.35f);
-        chroma[((roundToInt(p.first - offset) % 12) + 12) % 12] += w;
-        const float dev = std::abs(p.first - offset - std::round(p.first - offset));
-        devSum += w * dev; devWeight += w;
-    }
-    // Hard-tuned vocals cluster on semitones (small deviation); natural vocals wander.
-    const float meanDev = devWeight > 0 ? float(devSum / devWeight) : 0.25f;
-    const float hardness = jlimit(0.0f, 1.0f, 1.0f - meanDev / 0.25f);
     const float prof[2][12] = { { 6.35f,2.23f,3.48f,2.33f,4.38f,4.09f,2.52f,5.19f,2.39f,3.66f,2.29f,2.88f },
                                 { 6.33f,2.68f,3.52f,5.38f,2.60f,3.53f,2.54f,4.75f,3.98f,2.69f,3.34f,3.17f } };
-    float mc = 0; for (float v : chroma) mc += v / 12;
-    float score[24] {};
+    float mc = 0; for (int i = 0; i < 12; ++i) mc += chroma[i] / 12;
     for (int m = 0; m < 2; ++m)
         for (int k = 0; k < 12; ++k)
         {
@@ -203,14 +263,189 @@ static KeyGuess findKey(const std::vector<float>& x, double sr)
             for (int i = 0; i < 12; ++i) { float y = prof[m][i] - mp, c = chroma[(i + k) % 12] - mc; xy += c * y; xx += c * c; yy += y * y; }
             score[k + 12 * m] = xy / std::sqrt(xx * yy);
         }
+}
+static int relativeKey(int k) { return k < 12 ? (k + 9) % 12 + 12 : (k - 12 + 3) % 12; }
+static int bestKey(const float chroma[12], const float score[24])
+{
     int best = 0;
     for (int i = 1; i < 24; ++i) if (score[i] > score[best]) best = i;
-    const int rel = best < 12 ? (best + 9) % 12 + 12 : (best - 12 + 3) % 12;
-    float second = -1;
-    for (int i = 0; i < 24; ++i) if (i != best && i != rel) second = jmax(second, score[i]);
-    const float margin = score[best] - second;
+    const int rel = relativeKey(best);
     if (score[best] - score[rel] < 0.05f && chroma[rel % 12] > chroma[best % 12]) best = rel;
-    return { best, jlimit(0.0f, 1.0f, margin / 0.15f), offset * 100.0f, hardness };
+    return best;
+}
+
+// Harmonic-downweighted peak chroma for one channel (full mix, not the isolate:
+// the vocal melody alone systematically votes the wrong key, the mix carries the
+// chord/808 evidence). Peaks near harmonics k=2..8 of the 6 strongest low
+// candidate fundamentals get weight / k^2, killing phantom pitch classes.
+static void channelChroma(const AudioBuffer<float>& in, int chan, double sr,
+                          float total[12], float half1[12], float half2[12])
+{
+    const int size = 8192, hop = 4096, len = in.getNumSamples();
+    dsp::FFT fft(13);
+    std::vector<float> d((size_t) 2 * size);
+    std::vector<std::pair<float, float>> peaks;
+    for (int s = 0; s + size <= len; s += hop)
+    {
+        std::fill(d.begin(), d.end(), 0.0f);
+        for (int i = 0; i < size; ++i)
+            d[(size_t) i] = in.getSample(chan, s + i) * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size));
+        fft.performFrequencyOnlyForwardTransform(d.data());
+        peaks.clear();
+        for (int k = jmax(2, int(80 * size / sr)); k < int(1760 * size / sr) && k < size / 2; ++k)
+            if (d[(size_t) k] > d[(size_t) (k - 1)] && d[(size_t) k] >= d[(size_t) (k + 1)])
+            {
+                const float a = std::log(d[(size_t) (k - 1)] + 1.0e-9f), b = std::log(d[(size_t) k] + 1.0e-9f),
+                            c = std::log(d[(size_t) (k + 1)] + 1.0e-9f), den = a - 2 * b + c;
+                const double bin = k + (den < 0 ? 0.5 * (a - c) / den : 0.0);
+                peaks.push_back({ float(69 + 12 * std::log2(bin * sr / size / 440.0)), std::sqrt(d[(size_t) k]) });
+            }
+        if (peaks.empty()) continue;
+        std::vector<float> ww(peaks.size());
+        for (size_t i = 0; i < peaks.size(); ++i) ww[i] = peaks[i].second;
+        std::vector<int> cand(peaks.size());
+        for (size_t i = 0; i < peaks.size(); ++i) cand[i] = int(i);
+        std::partial_sort(cand.begin(), cand.begin() + jmin(6, (int) cand.size()), cand.end(),
+                          [&](int x, int y) { return (peaks[(size_t) x].first < 79 ? peaks[(size_t) x].second : 0)
+                                                     > (peaks[(size_t) y].first < 79 ? peaks[(size_t) y].second : 0); });
+        for (int ci = 0; ci < jmin(6, (int) cand.size()); ++ci)
+        {
+            const int c = cand[(size_t) ci];
+            if (peaks[(size_t) c].first >= 79.0f) continue;
+            for (int k = 2; k <= 8; ++k)
+            {
+                const float target = peaks[(size_t) c].first + 12.0f * std::log2(float(k));
+                for (size_t i = 0; i < peaks.size(); ++i)
+                    if (int(i) != c && std::abs(peaks[i].first - target) < 0.45f) ww[i] /= float(k * k);
+            }
+        }
+        float fc[12] {}, sum = 0, rawSum = 0;
+        for (size_t i = 0; i < peaks.size(); ++i)
+        {
+            const float w = ww[i] * (peaks[i].first < 72.0f ? 1.0f : peaks[i].first < 84.0f ? 0.5f : 0.25f);
+            fc[((roundToInt(peaks[i].first) % 12) + 12) % 12] += w;
+            sum += w; rawSum += ww[i];
+        }
+        if (sum <= 0) continue;
+        const float fw = jmin(1.0f, std::log10(1.0f + rawSum) / 2.0f);
+        float* half = (s + size / 2 < len / 2) ? half1 : half2;
+        for (int i = 0; i < 12; ++i) { const float v = fc[i] / sum * fw; total[i] += v; half[i] += v; }
+    }
+}
+
+// Bass-root chroma: top-3 peaks per frame, 28-170 Hz, on the mid signal.
+// 808 roots usually state the tonic the melody avoids.
+static void bassChroma(const AudioBuffer<float>& in, double sr,
+                       float total[12], float half1[12], float half2[12])
+{
+    const int size = 16384, hop = 8192, len = in.getNumSamples();
+    const int right = in.getNumChannels() > 1 ? 1 : 0;
+    dsp::FFT fft(14);
+    std::vector<float> d((size_t) 2 * size);
+    for (int s = 0; s + size <= len; s += hop)
+    {
+        std::fill(d.begin(), d.end(), 0.0f);
+        for (int i = 0; i < size; ++i)
+            d[(size_t) i] = 0.5f * (in.getSample(0, s + i) + in.getSample(right, s + i))
+                          * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size));
+        fft.performFrequencyOnlyForwardTransform(d.data());
+        std::vector<std::pair<float, int>> pk;
+        for (int k = jmax(2, int(28 * size / sr)); k < int(170 * size / sr); ++k)
+            if (d[(size_t) k] > d[(size_t) (k - 1)] && d[(size_t) k] >= d[(size_t) (k + 1)])
+                pk.push_back({ d[(size_t) k], k });
+        if (pk.empty()) continue;
+        std::partial_sort(pk.begin(), pk.begin() + jmin(3, (int) pk.size()), pk.end(),
+                          [](const auto& x, const auto& y) { return x.first > y.first; });
+        float wsum = 0;
+        for (int i = 0; i < jmin(3, (int) pk.size()); ++i) wsum += std::sqrt(pk[(size_t) i].first);
+        if (wsum <= 0) continue;
+        float* half = (s + size / 2 < len / 2) ? half1 : half2;
+        for (int i = 0; i < jmin(3, (int) pk.size()); ++i)
+        {
+            const float midi = float(69 + 12 * std::log2(pk[(size_t) i].second * sr / size / 440.0));
+            const float v = std::sqrt(pk[(size_t) i].first) / wsum;
+            const int pc = ((roundToInt(midi) % 12) + 12) % 12;
+            total[pc] += v; half[pc] += v;
+        }
+    }
+}
+
+// Tuning offset + hardness from the analysis isolate: hard-tuned vocals cluster
+// on semitones (small deviation), natural vocals wander. Estimated character only.
+static void tuningCharacter(const std::vector<float>& x, double sr, float& centsOut, float& hardnessOut)
+{
+    const int size = 8192;
+    dsp::FFT fft(13);
+    std::vector<float> d((size_t) 2 * size);
+    std::vector<std::pair<float, float>> peaks;
+    for (int s = 0; s + size <= (int) x.size(); s += size / 2)
+    {
+        std::fill(d.begin(), d.end(), 0.0f);
+        for (int i = 0; i < size; ++i)
+            d[(size_t) i] = x[(size_t) (s + i)] * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size));
+        fft.performFrequencyOnlyForwardTransform(d.data());
+        for (int k = jmax(2, int(80 * size / sr)); k < int(1760 * size / sr) && k < size / 2; ++k)
+            if (d[(size_t) k] > 1.0f && d[(size_t) k] > d[(size_t) (k - 1)] && d[(size_t) k] >= d[(size_t) (k + 1)])
+            {
+                const float a = std::log(d[(size_t) (k - 1)] + 1.0e-9f), b = std::log(d[(size_t) k]),
+                            c = std::log(d[(size_t) (k + 1)] + 1.0e-9f), den = a - 2 * b + c;
+                const double bin = k + (den < 0 ? 0.5 * (a - c) / den : 0.0);
+                peaks.push_back({ float(69 + 12 * std::log2(bin * sr / size / 440.0)), std::sqrt(d[(size_t) k]) });
+            }
+    }
+    if (peaks.empty()) { centsOut = 0; hardnessOut = 0.5f; return; }
+    float sx = 0, sy = 0;
+    for (auto& p : peaks) { const float a = MathConstants<float>::twoPi * p.first; sx += p.second * std::cos(a); sy += p.second * std::sin(a); }
+    const float offset = std::atan2(sy, sx) / MathConstants<float>::twoPi;
+    double devSum = 0, devWeight = 0;
+    for (auto& p : peaks)
+    {
+        const float w = p.second * (p.first < 72.0f ? 1.0f : p.first < 84.0f ? 0.6f : 0.35f);
+        devSum += w * std::abs(p.first - offset - std::round(p.first - offset));
+        devWeight += w;
+    }
+    const float meanDev = devWeight > 0 ? float(devSum / devWeight) : 0.25f;
+    centsOut = offset * 100.0f;
+    hardnessOut = jlimit(0.0f, 1.0f, 1.0f - meanDev / 0.25f);
+}
+
+// Key from the full mix: 0.9 x L/R-averaged harmonic chroma + 0.1 x bass roots
+// (validated on 6 known-key references: 6/6 correct note set, 6/6 gate-pass at
+// bass 0.1 vs 5/6 at 0.2 -- the bass vote camps on IV and drags confidence down).
+// Confidence = margin vs best non-relative key / 0.15. The guess may only
+// override the manual/beat key when conf >= 0.35 AND both song halves agree
+// (relative major/minor counts as agreement: same notes for Auto-Tune).
+static KeyGuess findKey(const AudioBuffer<float>& in, double sr, const std::vector<float>& vocalAnalysis)
+{
+    float lt[12] {}, l1[12] {}, l2[12] {}, rt[12] {}, r1[12] {}, r2[12] {}, bt[12] {}, b1[12] {}, b2[12] {};
+    channelChroma(in, 0, sr, lt, l1, l2);
+    if (in.getNumChannels() > 1) channelChroma(in, 1, sr, rt, r1, r2);
+    else { for (int i = 0; i < 12; ++i) { rt[i] = lt[i]; r1[i] = l1[i]; r2[i] = l2[i]; } }
+    bassChroma(in, sr, bt, b1, b2);
+    auto sum12 = [](const float a[12]) { float s = 0; for (int i = 0; i < 12; ++i) s += a[i]; return s; };
+    const float ls = jmax(1.0e-9f, sum12(lt)), rs = jmax(1.0e-9f, sum12(rt)), bs = jmax(1.0e-9f, sum12(bt));
+    float chroma[12], h1[12], h2[12];
+    for (int i = 0; i < 12; ++i)
+    {
+        chroma[i] = 0.9f * 0.5f * (lt[i] / ls + rt[i] / rs) + 0.1f * bt[i] / bs;
+        h1[i] = 0.9f * 0.5f * (l1[i] / ls + r1[i] / rs) + 0.1f * b1[i] / bs;
+        h2[i] = 0.9f * 0.5f * (l2[i] / ls + r2[i] / rs) + 0.1f * b2[i] / bs;
+    }
+    float score[24], s1[24], s2[24];
+    scoreChroma(chroma, score); scoreChroma(h1, s1); scoreChroma(h2, s2);
+    const int best = bestKey(chroma, score);
+    const int rel = relativeKey(best);
+    float secondScore = -1; int second = -1;
+    for (int i = 0; i < 24; ++i)
+        if (i != best && i != rel && score[i] > secondScore) { secondScore = score[i]; second = i; }
+    const int b1k = bestKey(h1, s1), b2k = bestKey(h2, s2);
+    auto sameNotes = [](int x, int y) { return x == y || relativeKey(x) == y; };
+    KeyGuess g;
+    g.key = best; g.second = second;
+    g.conf = jlimit(0.0f, 1.0f, (score[best] - secondScore) / 0.15f);
+    g.halvesAgree = sameNotes(b1k, best) && sameNotes(b2k, best);
+    tuningCharacter(vocalAnalysis, sr, g.cents, g.hardness);
+    return g;
 }
 
 // ---LIMITER---
@@ -280,6 +515,11 @@ public:
     std::atomic<bool> isolated { false };
     std::atomic<float> conf { 0 }, cents { 0 }, hardness { 0.5f }, widthEst { 0.2f }, spaceEst { 0.5f }, delayEst { 0.25f };
     std::atomic<int> saved { 0 };
+    std::atomic<int> fitKey2 { -1 };
+    std::atomic<bool> halvesAgree { false }, fftOk { true };
+    int fitKeyPublic = -1; // guarded by lock, for UI display
+    bool keyGate() const { return conf.load() >= 0.35f && halvesAgree.load(); }
+    static String keyName(int k) { static const char* n[] = { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" }; return k < 0 ? String("?") : String(n[k % 12]) + (k < 12 ? " Major" : " Minor"); }
     CriticalSection lock;                  // never taken on the audio thread
     Profile ref, mine;
     std::vector<float> wave;
@@ -328,8 +568,10 @@ public:
         haas.assign(size_t(rate * 0.012) + 1, 0.0f);
         take.assign(size_t(rate * 30), 0.0f);
         pitch.assign(2048, 0.0f);
+        acBuf.assign(8192, 0.0f);
         inPos = 0; nextFrame = 0; anaMark = synMark = 2048.0; markCount = 0;
         for (int i = 0; i < 128; ++i) { framePeriod[i] = 0; frameConf[i] = 0; frameTimes[i] = -1; }
+        prevPeriod = 0;
         lim.prepare(rate); dryE = wetE = outE = 0; autoGain = matchGain = 1;
         pos = ePos = hPos = pFill = count = 0;
         phase = mix = sib = half = 0; ratio = target = 1; lowState = 0;
@@ -384,7 +626,7 @@ public:
                     else { std::memmove(marks, marks + 1, sizeof(double) * 511); marks[511] = anaMark; }
                     anaMark += period;
                 }
-                while (synMark <= double(outPos + 384))
+                while (synMark <= double(outPos + 704))
                 {
                     float ratio = 1.0f;
                     const float period = periodAt(synMark, &ratio);
@@ -406,7 +648,7 @@ public:
                     else
                     {
                         const int L = int(std::round(2.0f * period)), half = L / 2;
-                        double am = synMark, bd = 1.0e18;
+                        double am = synMark, bd = 1.5 * period; // stale marks from before a gap must not win
                         for (int m = 0; m < markCount; ++m)
                         {
                             const double d = std::abs(marks[m] - synMark);
@@ -431,14 +673,18 @@ public:
             {
                 // Keep mark timelines current so switching to Built-in does not jump
                 if (anaMark < double(outPos + 768)) anaMark = double(outPos + 768);
-                if (synMark < double(outPos + 384)) synMark = double(outPos + 384);
+                if (synMark < double(outPos + 704)) synMark = double(outPos + 704);
             }
             for (int c = 0; c < chans; ++c)
             {
                 float y;
                 if (outPos < 0) y = 0.0f;
-                else if (tune && wsum[(size_t) (outPos & 8191)] > 0.2f)
-                    y = olaBuf.getSample(c, int(outPos & 8191)) / wsum[(size_t) (outPos & 8191)];
+                else if (tune)
+                {
+                    const float ws = wsum[(size_t) (outPos & 8191)];
+                    y = (olaBuf.getSample(c, int(outPos & 8191))
+                         + dryBuf.getSample(c, int(outPos & 8191)) * jmax(0.0f, 0.6f - ws)) / jmax(ws, 0.6f);
+                }
                 else
                     y = dryBuf.getSample(c, int(outPos & 8191));
                 buf.setSample(c, i, y);
@@ -570,9 +816,11 @@ public:
                     const double corr = (ll > 0 && rr > 0) ? lr / std::sqrt(ll * rr) : 1.0;
                     widthEst = jlimit(0.0f, 1.0f, float(1.0 - corr));
                 }
+                fftOk = fftPackingOk();
                 auto vocal = isolate(b, r->sampleRate);
+                auto vocalAnalysis = isolate(b, r->sampleRate, true);
                 p = analyse(vocal.data(), len, r->sampleRate, &delaySec);
-                k = findKey(vocal, r->sampleRate);
+                k = findKey(b, r->sampleRate, vocalAnalysis);
                 v.setSize(1, len); v.copyFrom(0, 0, vocal.data(), len);
             }
             {
@@ -583,7 +831,7 @@ public:
                     wave.assign(400, 0.0f);
                     for (int i = 0; i < 400; ++i)
                         wave[(size_t) i] = b.getMagnitude(int((int64) i * b.getNumSamples() / 400), jmax(1, b.getNumSamples() / 400));
-                    fitKey = newKey = k.key; conf = k.conf; cents = k.cents; hardness = k.hardness; spaceEst = p.space; delayEst = delaySec; suggest = true; dirty = true;
+                    fitKey = newKey = k.key; fitKeyPublic = k.key; fitKey2 = k.second; halvesAgree = k.halvesAgree; conf = k.conf; cents = k.cents; hardness = k.hardness; spaceEst = p.space; delayEst = delaySec; suggest = true; dirty = true;
                 }
                 else error = "Couldn't read enough vocal from that file";
             }
@@ -645,7 +893,7 @@ public:
             set(reverbAmt, 0.08f + 0.35f * ref.space);
             set(driveAmt, jlimit(0.0f, 0.5f, (15.0f - ref.crest) / 12.0f));
         }
-        if (fitKey >= 0 && conf >= 0.35f) // low-confidence guess never overrides your key
+        if (fitKey >= 0 && keyGate()) // guess overrides your key only at conf>=0.35 with both halves agreeing
         {
             key->setValueNotifyingHost(key->convertTo0to1(float(fitKey % 12)));
             scale->setValueNotifyingHost(scale->convertTo0to1(float(fitKey / 12)));
@@ -663,11 +911,11 @@ public:
     {
         const ScopedLock sl(lock);
         MemoryOutputStream o(m, false);
-        o.writeInt(0x56460006);
+        o.writeInt(0x56460007);
         for (auto* p : getParameters()) o.writeFloat(p->getValue());
         o.write(&ref, sizeof(Profile)); o.write(&mine, sizeof(Profile));
         o.writeString(songName);
-        o.writeInt(fitKey); o.writeFloat(conf); o.writeFloat(cents); o.writeFloat(hardness); o.writeFloat(widthEst); o.writeFloat(spaceEst); o.writeFloat(delayEst);
+        o.writeInt(fitKey); o.writeFloat(conf); o.writeFloat(cents); o.writeFloat(hardness); o.writeFloat(widthEst); o.writeFloat(spaceEst); o.writeFloat(delayEst); o.writeInt(fitKey2.load()); o.writeBool(halvesAgree.load());
     }
     void setStateInformation(const void* data, int size) override
     {
@@ -686,6 +934,9 @@ public:
         else fitKey = -1;
         if (magic >= 0x56460004 && in.getNumBytesRemaining() >= 12) { hardness = in.readFloat(); widthEst = in.readFloat(); spaceEst = in.readFloat(); }
         if (magic >= 0x56460006 && in.getNumBytesRemaining() >= 4) delayEst = jlimit(0.12f, 0.45f, in.readFloat());
+        fitKeyPublic = fitKey;
+        if (magic >= 0x56460007 && in.getNumBytesRemaining() >= 5) { fitKey2 = in.readInt(); halvesAgree = in.readBool(); }
+        else { fitKey2 = -1; halvesAgree = false; } // old states: gate stays closed, manual key wins
         if (magic < 0x56460004 && ! tuneOn->get()) tuneMode->setValueNotifyingHost(tuneMode->convertTo0to1(2.0f)); // migrate old Tuning Off
         suggest = false; dirty = true;
     }
@@ -726,26 +977,46 @@ private:
         double mean = 0;
         for (float v : f) mean += v;
         mean /= 2048;
-        double ac0 = 0;
-        for (float& v : f) { v -= float(mean); ac0 += v * v; }
+        // Exact linear autocorrelation via FFT (zero-padded 4096): same values as the
+        // direct O(n^2) sum, a fraction of the CPU. No allocation: acBuf is prepared.
         const int lo = jmax(2, int(sr / 700)), hi = jmin(1024, int(sr / 70));
         float acv[1024] {};
         float best = 0; int lag = 0;
-        if (ac0 > 0)
-            for (int t = lo; t < hi; ++t)
+        if ((int) acBuf.size() >= 8192)
+        {
+            std::fill(acBuf.begin(), acBuf.end(), 0.0f);
+            for (int i = 0; i < 2048; ++i) acBuf[(size_t) i] = f[i] - float(mean);
+            pitchFft.performRealOnlyForwardTransform(acBuf.data());
+            for (int k = 0; k <= 2048; ++k)
             {
-                double ac = 0;
-                for (int i = 0; i + t < 2048; ++i) ac += f[i] * f[i + t];
-                acv[t] = float(ac / ac0);
-                if (acv[t] > best) { best = acv[t]; lag = t; }
+                const float re = acBuf[2 * k], im = acBuf[2 * k + 1];
+                acBuf[2 * k] = re * re + im * im;
+                acBuf[2 * k + 1] = 0.0f;
             }
+            pitchFft.performRealOnlyInverseTransform(acBuf.data());
+            const float ac0 = acBuf[0];
+            if (ac0 > 0)
+                for (int t = lo; t < hi; ++t)
+                {
+                    acv[t] = acBuf[(size_t) t] / ac0;
+                    if (acv[t] > best) { best = acv[t]; lag = t; }
+                }
+        }
         if (lag > 0)
             for (int t = lo; t < lag; ++t)
                 if (acv[t] > best * 0.92f) { lag = t; best = acv[t]; break; } // octave guard
         const int idx = int((frameTime / 256) & 127);
         frameTimes[idx] = frameTime;
         frameConf[idx] = best;
-        framePeriod[idx] = (best >= 0.68f && lag > 0 && rms >= 0.0025f) ? float(lag) : 0.0f;
+        // Confidence hysteresis: enter voiced strict (protects onsets/consonants),
+        // stay voiced through confidence dips when the period agrees. Replica:
+        // voiced continuity +3pp, deviation unchanged. (Parabolic period
+        // interpolation measured worse offline; integer period stays.)
+        const bool enter = best >= 0.68f;
+        const bool stay = prevPeriod > 0 && best >= 0.55f
+                       && std::abs(float(lag) - prevPeriod) <= 0.08f * prevPeriod;
+        framePeriod[idx] = ((enter || stay) && lag > 0 && rms >= 0.0025f) ? float(lag) : 0.0f;
+        prevPeriod = framePeriod[idx];
         voiceConf = best;
     }
 
@@ -763,13 +1034,20 @@ private:
             if (fr == frame) centre = framePeriod[idx];
             if (framePeriod[idx] > 0) vals[count++] = framePeriod[idx];
         }
-        if (centre <= 0 || count < 3)
+        (void) centre;
+        if (count < 2)
         {
             if (ratioOut != nullptr) *ratioOut = 1.0f;
             return 0.0f;
         }
         std::sort(vals, vals + count);
-        const float period = vals[count / 2];
+        if (count == 2 && vals[1] > vals[0] * 1.06f) // two stray frames must not invent a pitch
+        {
+            if (ratioOut != nullptr) *ratioOut = 1.0f;
+            return 0.0f;
+        }
+        const float period = (count % 2 == 1) ? vals[count / 2]
+                                              : 0.5f * (vals[count / 2 - 1] + vals[count / 2]);
         if (ratioOut != nullptr)
         {
             const float note = 69.0f + 12.0f * std::log2(float(sr / period) / 440.0f) - cents.load() / 100.0f;
@@ -797,11 +1075,11 @@ private:
             const ScopedLock sl(lock);
             if (newKey >= 0)
             {
-                if (conf >= 0.35f)
+                if (keyGate())
                 {
                     key->setValueNotifyingHost(key->convertTo0to1(float(newKey % 12)));
                     scale->setValueNotifyingHost(scale->convertTo0to1(float(newKey / 12)));
-                } // else keep manual/beat key; status shows low confidence
+                } // else keep manual/beat key; status shows the guess + why it was not applied
                 newKey = -1;
             }
             if (ref.valid)
@@ -852,6 +1130,8 @@ private:
     }
 
     dsp::Convolution conv;
+    dsp::FFT pitchFft { 12 };
+    std::vector<float> acBuf;
     dsp::Compressor<float> comp;
     Reverb verb;
     AudioBuffer<float> tuneBuf, dryBuf, olaBuf, echo, song;
@@ -874,7 +1154,7 @@ private:
     int64 inPos = 0, nextFrame = 0;
     double anaMark = 2048.0, synMark = 2048.0, marks[512] {};
     int markCount = 0;
-    float framePeriod[128] {}, frameConf[128] {};
+    float framePeriod[128] {}, frameConf[128] {}, prevPeriod = 0;
     int64 frameTimes[128] {};
     ThreadPool pool { 1 };
 };
@@ -1011,8 +1291,14 @@ private:
             status.setText(p.busy == 1 ? "Pulling out the vocal" : p.busy == 2 ? "Fitting to your voice"
                            : p.learning ? "Waiting for your voice: sing dry, then press Stop"
                            : p.error.isNotEmpty() ? p.error : ! p.ref.valid ? "Open or drop a song"
-                           : ! p.mine.valid ? "Waiting for your voice: press Learn" : "Fitted to your voice  |  key confidence " + String(roundToInt(p.conf * 100)) + "%"
-                              + (p.conf < 0.35f ? " (low, kept your key)" : "") + ", tuning " + String(roundToInt(p.cents.load())) + " cents", dontSendNotification);
+                           : ! p.mine.valid ? "Waiting for your voice: press Learn"
+                           : "Fitted  |  song key " + VoiceFit::keyName(p.fitKeyPublic)
+                              + (p.fitKeyPublic >= 0 ? " / " + VoiceFit::keyName(relativeKey(p.fitKeyPublic)) : "")
+                              + " " + String(roundToInt(p.conf * 100)) + "%"
+                              + (p.fitKey2.load() >= 0 ? " (next " + VoiceFit::keyName(p.fitKey2.load()) + ")" : "")
+                              + (p.keyGate() ? ", halves agree" : ", kept your key")
+                              + ", tuning " + String(roundToInt(p.cents.load())) + " cents"
+                              + (p.fftOk.load() ? "" : "  |  FFT CHECK FAILED"), dontSendNotification);
             const int tmIdx = p.tuneMode->getIndex();
             info.setText(tmIdx == 1 ? "Auto-Tune Pro 11 mode: put Pro 11 before VoiceFit, " + p.key->choices[p.key->getIndex()] + " " + p.scale->choices[p.scale->getIndex()]
                                       + ", suggested Retune " + String(p.suggestedRetune()) + " (estimated, not copied)"

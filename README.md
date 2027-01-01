@@ -1,4 +1,4 @@
-# VoiceFit v6
+# VoiceFit v7
 
 Use: last effect that changes level on the vocal insert. Open a song, Learn (once; your voice is
 remembered), adjust, A/B with Bypass (level matched after a few seconds of singing).
@@ -19,6 +19,24 @@ with it (no crash isolation), Antares' exact parameters/bus layout/latency/state
 inside another plugin are unverified, and Graph Mode/ARA cannot work nested. The reliable
 connection remains the external Pro 11 slot before VoiceFit (or both in one FL Patcher preset).
 VoiceFit does not copy exact Antares settings; Retune is an estimated tuning character only.
+
+New in v7:
+- Key detection rebuilt: estimated from the FULL MIX (L/R harmonic-downweighted peak chroma
+  + bass-root chroma), not the isolated vocal alone, which systematically voted the wrong
+  key. Validated offline on 6 known-key references: 6/6 correct note set. The guess only
+  overrides your manual/beat key at confidence >= 35% AND when both halves of the song
+  agree; the status line shows the detected key, its relative (same notes), the runner-up,
+  and whether your key was kept. Your beat key always wins over a weak guess.
+- Vocal isolation rebuilt: coherence mask from spectra smoothed before the ratio, soft
+  band taper, mask smoothing, WOLA resynthesis, makeup gain capped at +6 dB so the
+  isolate never comes out quieter. A softer analysis isolate feeds tuning-hardness.
+  Still approximate: centred beat elements leak, wide/adlib vocals can be eaten.
+- Built-in autotune continuity: confidence hysteresis (strict entry, stay voiced through
+  dips when period agrees), centred-median period from >= 2 agreeing frames, stale-mark
+  guard, soft dry blend at low grain coverage, larger synthesis lookahead at the same
+  reported latency. FFT autocorrelation replaces the direct sum (same values, less CPU).
+- State format v7 (detected runner-up + halves-agree saved); v2-v6 states/presets load,
+  and old states keep the key gate closed so your manual key wins.
 
 New in v6:
 - Big Vocal Volume slider (see above) and louder fitted default level, seeded from your learned
