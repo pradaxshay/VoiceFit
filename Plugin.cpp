@@ -79,7 +79,7 @@ static std::vector<float> isolate(const AudioBuffer<float>& in, double sr)
     return out;
 }
 
-struct KeyGuess { int key = 0; float conf = 0, cents = 0; };
+struct KeyGuess { int key = 0; float conf = 0, cents = 0, hardness = 0.5f; };
 static KeyGuess findKey(const std::vector<float>& x, double sr)
 {
     const int size = 8192;
@@ -103,7 +103,17 @@ static KeyGuess findKey(const std::vector<float>& x, double sr)
     for (auto& p : peaks) { float a = MathConstants<float>::twoPi * p.first; sx += p.second * std::cos(a); sy += p.second * std::sin(a); }
     const float offset = std::atan2(sy, sx) / MathConstants<float>::twoPi;
     float chroma[12] {};
-    for (auto& p : peaks) chroma[((roundToInt(p.first - offset) % 12) + 12) % 12] += p.second;
+    double devSum = 0, devWeight = 0;
+    for (auto& p : peaks)
+    {
+        const float w = p.second * (p.first < 72.0f ? 1.0f : p.first < 84.0f ? 0.6f : 0.35f);
+        chroma[((roundToInt(p.first - offset) % 12) + 12) % 12] += w;
+        const float dev = std::abs(p.first - offset - std::round(p.first - offset));
+        devSum += w * dev; devWeight += w;
+    }
+    // Hard-tuned vocals cluster on semitones (small deviation); natural vocals wander.
+    const float meanDev = devWeight > 0 ? float(devSum / devWeight) : 0.25f;
+    const float hardness = jlimit(0.0f, 1.0f, 1.0f - meanDev / 0.25f);
     const float prof[2][12] = { { 6.35f,2.23f,3.48f,2.33f,4.38f,4.09f,2.52f,5.19f,2.39f,3.66f,2.29f,2.88f },
                                 { 6.33f,2.68f,3.52f,5.38f,2.60f,3.53f,2.54f,4.75f,3.98f,2.69f,3.34f,3.17f } };
     float mc = 0; for (float v : chroma) mc += v / 12;
@@ -123,7 +133,7 @@ static KeyGuess findKey(const std::vector<float>& x, double sr)
     for (int i = 0; i < 24; ++i) if (i != best && i != rel) second = jmax(second, score[i]);
     const float margin = score[best] - second;
     if (score[best] - score[rel] < 0.05f && chroma[rel % 12] > chroma[best % 12]) best = rel;
-    return { best, jlimit(0.0f, 1.0f, margin / 0.15f), offset * 100.0f };
+    return { best, jlimit(0.0f, 1.0f, margin / 0.15f), offset * 100.0f, hardness };
 }
 
 // ---LIMITER---
@@ -133,7 +143,7 @@ struct Limiter
     std::vector<float> line[2], req, held, hist[2];
     float taps[3][8] {};
     int A = 96, dp = 0, gp = 0;
-    float ceil = 0.871f, rel = 0.0003f, follow = 1; // -1.2 dBFS
+    float ceil = 0.841f, rel = 0.0003f, follow = 1; // -1.5 dBFS
     double sum = 0;
     int latency() const { return A - 1 + 4; }
     void prepare(double sr)
@@ -189,9 +199,9 @@ class VoiceFit : public AudioProcessor, private Timer
 public:
     AudioParameterFloat *amount, *reverbAmt, *delayAmt, *driveAmt, *width, *gainDb, *strength, *deess, *air;
     AudioParameterBool *tuneOn, *bypass;
-    AudioParameterChoice *key, *scale, *mode;
+    AudioParameterChoice *key, *scale, *mode, *tuneMode;
     std::atomic<bool> isolated { false };
-    std::atomic<float> conf { 0 }, cents { 0 };
+    std::atomic<float> conf { 0 }, cents { 0 }, hardness { 0.5f }, widthEst { 0.2f }, spaceEst { 0.5f };
     std::atomic<int> saved { 0 };
     CriticalSection lock;                  // never taken on the audio thread
     Profile ref, mine;
@@ -218,6 +228,7 @@ public:
         knob(deess, "deess", "De-ess", 0, 1, 0.5f);
         knob(air, "air", "Air", 0, 1, 0.0f);
         addParameter(mode = new AudioParameterChoice({ "mode", 1 }, "Mode", { "Lead", "Double", "Adlib" }, 0));
+        addParameter(tuneMode = new AudioParameterChoice({ "tuneMode", 1 }, "Tuning mode", { "Built-in", "Auto-Tune Pro 11", "Off" }, 0));
         MemoryBlock m;
         if (folder().getChildFile("voice.bin").loadFileAsData(m) && m.getSize() == sizeof(Profile)) m.copyTo(&mine, 0, sizeof(Profile));
         startTimerHz(10);
@@ -264,7 +275,7 @@ public:
             count = c;
         }
         const float amt = amount->get();
-        const bool tune = tuneOn->get(), off = bypass->get();
+        const bool tune = tuneMode->getIndex() == 0 && tuneOn->get(), off = bypass->get(); // Pro 11 mode: Antares slot before VoiceFit, no double-tuning
         // Tuner: two crossfaded read heads on a short delay line
         int p = pos;
         for (int i = 0; i < n; ++i, p = (p + 1) & 8191)
@@ -301,7 +312,7 @@ public:
             lowState += coef * (x - lowState);
             float high = x - lowState;
             sib += 0.01f * (std::abs(high) / (std::abs(x) + 0.001f) - sib);
-            float cut = jlimit(0.0f, 0.6f, (sib - 0.5f) * 2.0f) * deess->get() * 2.0f;
+            float cut = jlimit(0.0f, 0.85f, jlimit(0.0f, 0.6f, (sib - 0.5f) * 2.0f) * deess->get() * 2.0f);
             for (int c = 0; c < chans; ++c) buf.setSample(c, i, buf.getSample(c, i) - cut * high);
         }
         comp.setThreshold(threshold); comp.setRatio(compRatio);
@@ -324,7 +335,7 @@ public:
             ePos = (ePos + 1) % eLen;
         }
         Reverb::Parameters rp;
-        rp.roomSize = 0.55f; rp.damping = 0.5f; rp.dryLevel = 0.5f; rp.width = 1.0f;
+        rp.roomSize = jlimit(0.2f, 0.9f, 0.35f + 0.45f * spaceEst.load()); rp.damping = 0.5f; rp.dryLevel = 0.5f; rp.width = 1.0f;
         rp.wetLevel = jmin(1.0f, reverbAmt->get() * amt * 0.4f * space);
         verb.setParameters(rp);
         if (chans == 2) verb.processStereo(buf.getWritePointer(0), buf.getWritePointer(1), n);
@@ -403,6 +414,13 @@ public:
                 int len = (int) jmin((int64) r->lengthInSamples, (int64) (r->sampleRate * 240));
                 b.setSize(jmin(2, (int) r->numChannels), len);
                 r->read(&b, 0, len, 0, true, true);
+                if (b.getNumChannels() > 1)
+                {
+                    double ll = 0, rr = 0, lr = 0;
+                    for (int i = 0; i < len; i += 4) { double a = b.getSample(0, i), c = b.getSample(1, i); ll += a * a; rr += c * c; lr += a * c; }
+                    const double corr = (ll > 0 && rr > 0) ? lr / std::sqrt(ll * rr) : 1.0;
+                    widthEst = jlimit(0.0f, 1.0f, float(1.0 - corr));
+                }
                 auto vocal = isolate(b, r->sampleRate);
                 p = analyse(vocal.data(), len, r->sampleRate);
                 k = findKey(vocal, r->sampleRate);
@@ -415,8 +433,8 @@ public:
                     ref = p; songName = file.getFileNameWithoutExtension(); error = {};
                     wave.assign(400, 0.0f);
                     for (int i = 0; i < 400; ++i)
-                        wave[(size_t) i] = b.getMagnitude(int((int64) i * b.getNumSamples() / 400), b.getNumSamples() / 400);
-                    fitKey = newKey = k.key; conf = k.conf; cents = k.cents; suggest = true; dirty = true;
+                        wave[(size_t) i] = b.getMagnitude(int((int64) i * b.getNumSamples() / 400), jmax(1, b.getNumSamples() / 400));
+                    fitKey = newKey = k.key; conf = k.conf; cents = k.cents; hardness = k.hardness; spaceEst = p.space; suggest = true; dirty = true;
                 }
                 else error = "Couldn't read enough vocal from that file";
             }
@@ -467,16 +485,18 @@ public:
         const ScopedLock sl(lock);
         if (voice.valid) { mine = voice; dirty = true; }   // your latest voice wins
     }
+    float suggestedStrength() const { return jlimit(0.4f, 1.0f, 0.55f + 0.45f * hardness.load()); }
+    int suggestedRetune() const { return jlimit(0, 30, roundToInt(30.0f - 26.0f * hardness.load())); }
     void resetToFit()
     {
         const ScopedLock sl(lock);
-        set(amount, 0.76f); set(delayAmt, 0.08f); set(width, 0.2f); set(gainDb, 0); set(strength, 1); set(deess, 0.5f); set(air, 0);
+        set(amount, 0.76f); set(delayAmt, 0.03f + 0.06f * spaceEst.load()); set(width, jlimit(0.05f, 0.6f, 0.1f + 0.4f * widthEst.load())); set(gainDb, 0); set(strength, suggestedStrength()); set(deess, 0.5f); set(air, 0);
         if (ref.valid)
         {
             set(reverbAmt, 0.08f + 0.35f * ref.space);
             set(driveAmt, jlimit(0.0f, 0.5f, (15.0f - ref.crest) / 12.0f));
         }
-        if (fitKey >= 0)
+        if (fitKey >= 0 && conf >= 0.35f) // low-confidence guess never overrides your key
         {
             key->setValueNotifyingHost(key->convertTo0to1(float(fitKey % 12)));
             scale->setValueNotifyingHost(scale->convertTo0to1(float(fitKey / 12)));
@@ -494,17 +514,17 @@ public:
     {
         const ScopedLock sl(lock);
         MemoryOutputStream o(m, false);
-        o.writeInt(0x56460003);
+        o.writeInt(0x56460004);
         for (auto* p : getParameters()) o.writeFloat(p->getValue());
         o.write(&ref, sizeof(Profile)); o.write(&mine, sizeof(Profile));
         o.writeString(songName);
-        o.writeInt(fitKey); o.writeFloat(conf); o.writeFloat(cents);
+        o.writeInt(fitKey); o.writeFloat(conf); o.writeFloat(cents); o.writeFloat(hardness); o.writeFloat(widthEst); o.writeFloat(spaceEst);
     }
     void setStateInformation(const void* data, int size) override
     {
         MemoryInputStream in(data, (size_t) size, false);
         const int magic = size >= 4 ? in.readInt() : 0;
-        const int count_ = magic == 0x56460003 ? 14 : magic == 0x56460002 ? 10 : 0;
+        const int count_ = magic == 0x56460004 ? 15 : magic == 0x56460003 ? 14 : magic == 0x56460002 ? 10 : 0;
         if (count_ == 0 || size < int(4 + count_ * 4 + 2 * sizeof(Profile))) return;
         for (int i = 0; i < count_; ++i) getParameters()[i]->setValueNotifyingHost(jlimit(0.0f, 1.0f, in.readFloat()));
         const ScopedLock sl(lock);
@@ -513,8 +533,10 @@ public:
         ref = r;
         if (v.valid) mine = v;
         songName = in.readString();
-        if (magic == 0x56460003) { fitKey = in.readInt(); conf = in.readFloat(); cents = in.readFloat(); }
+        if (magic >= 0x56460003) { fitKey = in.readInt(); conf = in.readFloat(); cents = in.readFloat(); }
         else fitKey = -1;
+        if (magic == 0x56460004 && in.getNumBytesRemaining() >= 12) { hardness = in.readFloat(); widthEst = in.readFloat(); spaceEst = in.readFloat(); }
+        if (magic != 0x56460004 && ! tuneOn->get()) tuneMode->setValueNotifyingHost(tuneMode->convertTo0to1(2.0f)); // migrate old Tuning Off
         suggest = false; dirty = true;
     }
 
@@ -565,14 +587,20 @@ private:
             const ScopedLock sl(lock);
             if (newKey >= 0)
             {
-                key->setValueNotifyingHost(key->convertTo0to1(float(newKey % 12)));
-                scale->setValueNotifyingHost(scale->convertTo0to1(float(newKey / 12)));
+                if (conf >= 0.35f)
+                {
+                    key->setValueNotifyingHost(key->convertTo0to1(float(newKey % 12)));
+                    scale->setValueNotifyingHost(scale->convertTo0to1(float(newKey / 12)));
+                } // else keep manual/beat key; status shows low confidence
                 newKey = -1;
             }
             if (ref.valid)
             {
                 set(reverbAmt, 0.08f + 0.35f * ref.space);
                 set(driveAmt, jlimit(0.0f, 0.5f, (15.0f - ref.crest) / 12.0f));
+                set(delayAmt, 0.03f + 0.06f * ref.space);
+                set(width, jlimit(0.05f, 0.6f, 0.1f + 0.4f * widthEst.load()));
+                set(strength, suggestedStrength());
                 fresh = mine.valid;
             }
         }
@@ -640,7 +668,7 @@ public:
     explicit Editor(VoiceFit& v) : AudioProcessorEditor(v), p(v)
     {
         for (Component* c : std::initializer_list<Component*> { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load,
-                                                               &tune, &bypass, &key, &scale, &status, &source, &flip, &reset, &modeBox, &list })
+                                                               &tune, &bypass, &key, &scale, &status, &info, &source, &flip, &reset, &modeBox, &tuneModeBox, &list })
             addAndMakeVisible(c);
         const char* names[] = { "Song", "Presets", "Voice" };
         for (int i = 0; i < 3; ++i) { tabs[i].setButtonText(names[i]); tabs[i].onClick = [this, i] { tab = i; resized(); repaint(); }; }
@@ -659,6 +687,8 @@ public:
         sc = std::make_unique<ComboBoxParameterAttachment>(*p.scale, scale);
         modeBox.addItemList(p.mode->choices, 1);
         mo = std::make_unique<ComboBoxParameterAttachment>(*p.mode, modeBox);
+        tuneModeBox.addItemList(p.tuneMode->choices, 1);
+        tm = std::make_unique<ComboBoxParameterAttachment>(*p.tuneMode, tuneModeBox);
         source.onClick = [this] { p.isolated = ! p.isolated; };
         flip.onClick = [this] { p.flipKey(); };
         reset.onClick = [this] { p.resetToFit(); };
@@ -669,14 +699,14 @@ public:
         ta = std::make_unique<ButtonParameterAttachment>(*p.tuneOn, tune);
         ba = std::make_unique<ButtonParameterAttachment>(*p.bypass, bypass);
         for (auto* b : { &tune, &bypass }) b->setColour(TextButton::buttonOnColourId, Colour(0xff2d7dd2));
-        status.setJustificationType(Justification::centred);
+        status.setJustificationType(Justification::centred); info.setJustificationType(Justification::centred);
         open.onClick = [this] { choose("*.wav;*.mp3;*.flac;*.aif;*.m4a", false, [this](File f) { p.loadSong(f); }); };
         play.onClick = [this] { p.togglePlay(); };
         learn.onClick = [this] { p.toggleLearn(); };
         save.onClick = [this] { p.savePreset(); };
         load.onClick = [this] { choose("*.voicefit", false, [this](File f)
             { p.loadPreset(f); }); };
-        setSize(600, 550);
+        setSize(600, 580);
         startTimerHz(10);
         timerCallback();
     }
@@ -715,14 +745,14 @@ public:
     {
         for (int i = 0; i < 3; ++i) tabs[i].setBounds(330 + i * 86, 10, 82, 26);
         open.setBounds(16, 180, 90, 28); play.setBounds(112, 180, 90, 28); learn.setBounds(208, 180, 140, 28);
-        bypass.setBounds(484, 180, 100, 28); status.setBounds(16, 214, 568, 24);
-        tune.setBounds(16, 248, 90, 28); key.setBounds(112, 248, 64, 28); scale.setBounds(180, 248, 100, 28);
-        flip.setBounds(284, 248, 100, 28); modeBox.setBounds(390, 248, 90, 28); reset.setBounds(486, 248, 100, 28);
+        bypass.setBounds(484, 180, 100, 28); status.setBounds(16, 212, 568, 22); info.setBounds(16, 234, 568, 22);
+        tune.setBounds(0, 0, 0, 0); tuneModeBox.setBounds(16, 262, 150, 28); key.setBounds(170, 262, 60, 28); scale.setBounds(234, 262, 96, 28);
+        flip.setBounds(334, 262, 96, 28); modeBox.setBounds(434, 262, 72, 28); reset.setBounds(510, 262, 74, 28);
         list.setBounds(140, 96, 320, 28); save.setBounds(190, 134, 100, 30); load.setBounds(310, 134, 100, 30);
         source.setBounds(354, 180, 124, 28);
         for (int i = 0; i < 9; ++i)
         {
-            const int x = 12 + (i % 5) * 115, y = 286 + (i / 5) * 128;
+            const int x = 12 + (i % 5) * 115, y = 300 + (i / 5) * 128;
             labels[i].setBounds(x, y, 110, 20); knobs[i].setBounds(x, y + 20, 110, 100);
         }
         open.setVisible(tab == 0); play.setVisible(tab == 0);
@@ -752,22 +782,28 @@ private:
             status.setText(p.busy == 1 ? "Pulling out the vocal" : p.busy == 2 ? "Fitting to your voice"
                            : p.learning ? "Waiting for your voice: sing dry, then press Stop"
                            : p.error.isNotEmpty() ? p.error : ! p.ref.valid ? "Open or drop a song"
-                           : ! p.mine.valid ? "Waiting for your voice: press Learn" : "Fitted to your voice  |  key confidence " + String(roundToInt(p.conf * 100)) + "%, tuning "
-                              + String(roundToInt(p.cents.load())) + " cents", dontSendNotification);
+                           : ! p.mine.valid ? "Waiting for your voice: press Learn" : "Fitted to your voice  |  key confidence " + String(roundToInt(p.conf * 100)) + "%"
+                              + (p.conf < 0.35f ? " (low, kept your key)" : "") + ", tuning " + String(roundToInt(p.cents.load())) + " cents", dontSendNotification);
+            const int tmIdx = p.tuneMode->getIndex();
+            info.setText(tmIdx == 1 ? "Auto-Tune Pro 11 mode: put Pro 11 before VoiceFit, " + p.key->choices[p.key->getIndex()] + " " + p.scale->choices[p.scale->getIndex()]
+                                      + ", suggested Retune " + String(p.suggestedRetune()) + " (estimated, not copied)"
+                         : tmIdx == 2 ? "Tuning off"
+                         : "Built-in tuning from song: character " + String(roundToInt(p.hardness * 100)) + "% hard, strength " + String(p.strength->get(), 2)
+                                      + ", suggested Pro 11 Retune " + String(p.suggestedRetune()), dontSendNotification);
             learn.setButtonText(p.learning ? "Stop" : p.mine.valid ? "Relearn" : "Learn my voice");
         }
         play.setButtonText(p.playing ? "Stop song" : "Play");
-        tune.setButtonText(p.tuneOn->get() ? "Tuning: On" : "Tuning: Off");
+        tune.setButtonText("Tuning"); tune.setVisible(false);
         repaint();
     }
     VoiceFit& p;
     int tab = 0;
     TextButton tabs[3], open { "Open" }, play, learn, source, flip { "Relative key" }, reset { "Reset to fit" }, save { "Save" }, load { "Load" }, tune, bypass { "Bypass" };
-    ComboBox key, scale, modeBox, list;
+    ComboBox key, scale, modeBox, tuneModeBox, list;
     Array<File> files;
     int seen = 0;
-    std::unique_ptr<ComboBoxParameterAttachment> mo;
-    Label status, labels[9];
+    std::unique_ptr<ComboBoxParameterAttachment> mo, tm;
+    Label status, info, labels[9];
     Slider knobs[9];
     OwnedArray<SliderParameterAttachment> sa;
     std::unique_ptr<ComboBoxParameterAttachment> ka, sc;
