@@ -2310,7 +2310,6 @@ public:
                     g.fillRect(24.0f + b * 21.5f, 176.0f - h, 15.0f, h);
                 }
         }
-    }
         if (panelOpen != 0)
         {
             g.setColour(Colour(0xcc05050a)); g.fillRect(getLocalBounds());
