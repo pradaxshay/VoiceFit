@@ -666,6 +666,7 @@ public:
     std::atomic<int> saved { 0 };
     std::atomic<int> fitKey2 { -1 };
     std::atomic<bool> halvesAgree { false }, fftOk { true };
+    std::atomic<float> inPeakDb { -60.0f }, outPeakDb { -60.0f }, limGrDb { 0.0f }; // UI meters, audio thread writes
     int fitKeyPublic = -1; // guarded by lock, for UI display
     bool keyGate() const { return conf.load() >= 0.35f && halvesAgree.load(); }
     static String keyName(int k) { static const char* n[] = { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" }; return k < 0 ? String("?") : String(n[k % 12]) + (k < 12 ? " Major" : " Minor"); }
@@ -1742,7 +1743,6 @@ private:
     float verbHpLow[2] {}, verbLpLow[2] {}, postLow[2] {}, driveState[2] {}, sideHpLow = 0, sideLpLow = 0;
     float sibPost = 0, duckEnv = 0, verbEnv = 0;
     int verbPos = 0;
-    std::atomic<float> inPeakDb { -60.0f }, outPeakDb { -60.0f }, limGrDb { 0.0f }; // UI meters, audio thread writes
     float inPeakEnv = 0, outPeakEnv = 0, grEnv = 0;
     float smAmt = 0.5f, smAir = 0, smDeess = 0, smDrive = 0, smReverb = 0, smDelay = 0, smWidth = 0, smGainDb = 0;
     float hannTable[4097] {};
