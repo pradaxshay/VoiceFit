@@ -2,6 +2,16 @@
 #include <juce_dsp/juce_dsp.h>
 using namespace juce;
 
+// v16: Nettspend-closeness pass on v15 measurements (loud p95 -1.0 dB vs usual,
+// gap p10 +12.8 dB washed, mud/shoulder/presence high, 7-10k air low, stem TP
+// +0.9 = plugin ceiling + downstream Insert-10 fader). Dry-keyed lookahead
+// rider/expander + wet-return gate (detector reads the dry ring ~35 ms ahead
+// inside the existing PSOLA latency: no added latency), explicit 320 Hz /
+// 4.2 kHz / 7-10 kHz EQ biases, gentler comp, less space, soft-clip crest
+// shave, limiter ceiling -1.85 dBFS / 4 ms lookahead. Claude merge: rider,
+// expander, wet fade, comp attack, EQ centres, TP aim -2 internal; deferred
+// Tune-only appended param (state/routing risk) and 15-20c hysteresis
+// (measured flat residue). No new params: state/ids unchanged, v2-v15 load.
 // v15: UI no-overlap (opaque panels, header/beat-key spacing) + safe guards.
 // v14: measured fit fixes (shoulder/body/air split, less space/width, loud-frame
 // auto-level, harder Built-in) + safety (non-finite input, fresh-fit panel reset,
@@ -863,12 +873,12 @@ struct Limiter
     // so the vocal does not get quieter. Gain AFTER VoiceFit (insert fader,
     // master, render normalise) can still push a stem over 0 dBTP -- no
     // in-plugin ceiling can fix downstream gain; keep VoiceFit last.
-    float ceil = 0.818f, rel = 0.0003f, follow = 1, lastGain = 1;
+    float ceil = 0.808f, rel = 0.0003f, follow = 1, lastGain = 1; // v16: -1.85 dBFS (aim ~-2 dBTP internal; stem TP +0.9 was ceiling + ~+2.5 downstream fader)
     double sum = 0;
     int latency() const { return A - 1 + 8; }
     void prepare(double sr)
     {
-        A = std::max(8, int(sr * 0.003)); rel = 1.0f - std::exp(-1.0f / float(sr * 0.08));
+        A = std::max(8, int(sr * 0.004)); rel = 1.0f - std::exp(-1.0f / float(sr * 0.06)); // v16: 4 ms lookahead, 60 ms release
         for (int c = 0; c < 2; ++c) { line[c].assign((size_t) latency(), 0.0f); hist[c].assign(16, 0.0f); }
         req.assign((size_t) A, 1.0f); held.assign((size_t) A, 1.0f);
         sum = A; follow = 1; dp = gp = 0;
@@ -1000,6 +1010,7 @@ public:
         verbBuf.setSize(2, jmax(block, 8192)); verbBuf.clear();
         verbDelay.setSize(2, int(rate * 0.04) + 1); verbDelay.clear(); // ~30 ms reverb predelay line
         wetMono.assign(size_t(jmax(block, 16384)), 0.0f);
+        gateCurve.assign(size_t(jmax(block, 16384)), 1.0f); relCurve.assign(size_t(jmax(block, 16384)), 0.0f); // v16 detector curves, prepared here: no audio-thread alloc
         haas.assign(size_t(rate * 0.007) + 1, 0.0f); // 7 ms Haas: width without the 12 ms echo/comb
         take.assign(size_t(rate * 30), 0.0f);
         pitch.assign(2048, 0.0f);
@@ -1014,6 +1025,7 @@ public:
         verbHpLow[0] = verbHpLow[1] = 0; verbLpLow[0] = verbLpLow[1] = 0;
         postLow[0] = postLow[1] = 0; airBand[0] = airBand[1] = 0; driveState[0] = driveState[1] = 0; driveHpLow[0] = driveHpLow[1] = 0;
         sideHpLow = sideLpLow = 0; sibPost = duckEnv = verbEnv = 0; verbPos = 0;
+        envPow = loudRefPow = 0; wetGateGain = riderGain = 1.0f; gapHold = 0; airBand2[0] = airBand2[1] = 0; // v16
         inPeakEnv = outPeakEnv = grEnv = 0; inPeakDb = -60.0f; outPeakDb = -60.0f; limGrDb = 0.0f;
         bypassMix = bypass->get() ? 1.0f : 0.0f;
         // Parameter smoothing starts AT the current values: no glide on load,
@@ -1041,7 +1053,7 @@ public:
         std::fill(wsum.begin(), wsum.end(), 0.0f); std::fill(haas.begin(), haas.end(), 0.0f);
         std::fill(wetMono.begin(), wetMono.end(), 0.0f);
         lim.prepare(sr); dryE = wetE = outE = 0; autoGain = matchGain = 1; levelAcquired = false;
-        sib = sibPost = duckEnv = verbEnv = 0; markCount = 0; lastSnapped = -999; smoothLogRatio = 0; synSpacing = 0;
+        sib = sibPost = duckEnv = verbEnv = 0; envPow = loudRefPow = 0; wetGateGain = riderGain = 1.0f; gapHold = 0; markCount = 0; lastSnapped = -999; smoothLogRatio = 0; synSpacing = 0; // v16 tails/detector cleared
     }
     bool isBusesLayoutSupported(const BusesLayout& l) const override
     {
@@ -1276,15 +1288,15 @@ public:
         // saturation refilling mud and spraying 16k+ fizz. Drive 0 = clean.
         const float drive = 1.0f + 3.5f * smDrive * amt;
         const float driveMix = 0.32f * jlimit(0.0f, 1.0f, amt * 1.5f) * jlimit(0.0f, 1.0f, smDrive * 4.0f);
-        const float driveCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 7000.0f / float(sr));
-        const float driveHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 300.0f / float(sr)); // v13: drive delta high-passed, no mud refill
+        const float driveCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 6000.0f / float(sr)); // v16: drive LP 7k->6k, less fizz refill
+        const float driveHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 400.0f / float(sr)); // v16: drive delta HP 300->400 Hz, less mud/shoulder refill
         // Delay wet: audible but capped/filtered/ducked. Fitted knob ~0.12 at
         // Amount 0.5 now lands ~0.10 wet (-20 dB) instead of 0.024 (-32 dB).
-        const float dlCap = md == 1 ? 0.06f : md == 2 ? 0.22f : 0.11f; // v14: measured space over-applied
+        const float dlCap = md == 1 ? 0.05f : md == 2 ? 0.18f : 0.09f; // v16: gap p10 still +12.8 dB vs usual, delay wet down
         const float dl = jmin(dlCap, smDelay * fxAmt * 1.2f * echoes);
         // Width: wet-side + presence-side only (see final loop); dry lead and
         // everything under ~1.8 kHz stay centred. Double near-centred, Adlib widest.
-        const float wdWet = jmin(0.25f, smWidth * fxAmt * (md == 1 ? 0.25f : md == 2 ? 1.2f : 0.6f)); // v14: stem was -12.2dB side/mid, target -16
+        const float wdWet = jmin(0.28f, smWidth * fxAmt * (md == 1 ? 0.3f : md == 2 ? 1.44f : 0.72f)); // v16: +20% wet-side to offset wet-gate side loss (side/mid was passing -16.9)
         const float wdDry = smWidth * fxAmt * (md == 1 ? 0.08f : md == 2 ? 0.55f : 0.25f);
         const int eLen = echo.getNumSamples(), dTime = jlimit(1, eLen - 1, int(sr * delayEst.load()));
         // Repeats are band-limited 300 Hz-3.5 kHz (first repeat included: the
@@ -1293,11 +1305,27 @@ public:
         // the dry lead, and the wet ducks under the vocal envelope so repeats
         // fill gaps instead of smearing consonants. Feedback < 0.55 through
         // unity-gain one-poles is unconditionally stable.
-        const float echoFb = jlimit(0.20f, 0.42f, 0.20f + 0.22f * spaceEst.load());
+        const float echoFb = jlimit(0.16f, 0.36f, 0.16f + 0.20f * spaceEst.load()); // v16: shorter repeat tail
         const float echoCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 3500.0f / float(sr));
         const float echoHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 300.0f / float(sr));
+        // v16 dry-keyed lookahead detector: envelope of the INPUT (usual-chain
+        // vocal, pre-comp/pre-wet) read ~35 ms ahead in the dry ring, inside
+        // the existing PSOLA latency. Keying on the wet output cannot tell a
+        // gap tail from a quiet word (v15 gap env was only ~11 dB under loud;
+        // the dry gap is ~25 dB under), so gates keyed on output either chop
+        // words or never close. Symmetric 25 ms power envelope (asymmetric
+        // peak followers bias ~4 dB high and never see the gap); loudRef is a
+        // slow p75-ish reference (400 ms up / 4 s down). Curves are stored
+        // per-sample for the reverb add and final rider/expander/air gate.
+        const int lookAhead = jlimit(0, PSOLA_LAT - 256, int(sr * 0.035));
+        const float envK = 1.0f - std::exp(-1.0f / float(sr * 0.025));
+        const float refUpK = 1.0f - std::exp(-1.0f / float(sr * 0.40));
+        const float refDnK = 1.0f - std::exp(-1.0f / float(sr * 4.0));
+        const float gateOpenK = 1.0f - std::exp(-1.0f / float(sr * 0.012));
+        const float gateCloseK = 1.0f - std::exp(-1.0f / float(sr * 0.25)); // Claude: wet fade ~250 ms
+        const float wetFloor = md == 1 ? 0.25f : md == 2 ? 0.35f : 0.16f; // Lead wet -16 dB in gaps, Adlib keeps more tail
         const float duckAtk = 1.0f - std::exp(-1.0f / float(sr * 0.01));
-        const float duckRel = 1.0f - std::exp(-1.0f / float(sr * 0.18));
+        const float duckRel = 1.0f - std::exp(-1.0f / float(sr * 0.26)); // v16: duck holds 260 ms into gaps (was 180)
         for (int i = 0; i < n; ++i)
         {
             float e[2] {}, wet[2] {}, x[2] {}, level = 0;
@@ -1312,13 +1340,30 @@ public:
                 level = jmax(level, std::abs(x[c]));
             }
             duckEnv += (level > duckEnv ? duckAtk : duckRel) * (level - duckEnv);
-            const float duck = 1.0f / (1.0f + 1.8f * duckEnv); // v14: repeats fill gaps, not phrases // ~-3..-4 dB under a loud phrase, open in gaps
+            const float duck = 1.0f / (1.0f + 2.0f * duckEnv); // v16 duck slightly deeper // ~-3..-4 dB under a loud phrase, open in gaps
+            {   // v16 detector + wet-return gate (see coeffs above)
+                float dp = 0;
+                for (int c = 0; c < chans; ++c)
+                {
+                    const float d = dryBuf.getSample(c, (pos + i - PSOLA_LAT + lookAhead + RING) & RING_MASK);
+                    dp += d * d / float(chans);
+                }
+                envPow += envK * (dp - envPow);
+                loudRefPow += (envPow > loudRefPow ? refUpK : refDnK) * (envPow - loudRefPow);
+                const float relDb = loudRefPow > 1.0e-9f ? 10.0f * std::log10(jmax(1.0e-9f, envPow) / loudRefPow) : 0.0f;
+                if (relDb > -12.0f) gapHold = int(sr * 0.12); else if (gapHold > 0) --gapHold; // 120 ms hold before tails fade
+                const float gateT = jlimit(0.0f, 1.0f, (relDb + 20.0f) / 12.0f);
+                float wetTarget = wetFloor + (1.0f - wetFloor) * gateT * gateT; // stays low through the gap shoulder
+                if (gapHold > 0) wetTarget = jmax(wetTarget, 0.55f);
+                wetGateGain += (wetTarget > wetGateGain ? gateOpenK : gateCloseK) * (wetTarget - wetGateGain);
+                if (i < (int) gateCurve.size()) { gateCurve[(size_t) i] = wetGateGain; relCurve[(size_t) i] = relDb; }
+            }
             float wetMonoSample = 0;
             for (int c = 0; c < chans; ++c)
             {
                 echoLow[c] += echoCoef * (e[c] - echoLow[c]);
                 echoHpLow[c] += echoHpCoef * (echoLow[c] - echoHpLow[c]);
-                wet[c] = (echoLow[c] - echoHpLow[c]) * dl * duck;
+                wet[c] = (echoLow[c] - echoHpLow[c]) * dl * duck * wetGateGain; // v16: repeats gated in gaps, not just ducked under phrases
                 const float cross = chans == 2 ? 0.15f * e[1 - c] : 0.0f;
                 echo.setSample(c, ePos, x[c] + echoLow[c] * echoFb + cross * echoFb);
                 buf.setSample(c, i, x[c] + wet[c]);
@@ -1332,11 +1377,11 @@ public:
         // ~30 ms, band-limited 250 Hz-6 kHz and ducked under the vocal, so the
         // tail is audible space behind the voice, not mud on top of it.
         Reverb::Parameters rp;
-        rp.roomSize = jlimit(0.45f, 0.65f, 0.45f + 0.20f * spaceEst.load());
-        rp.damping = jlimit(0.40f, 0.60f, 0.55f - 0.02f * brightGap.load());
+        rp.roomSize = jlimit(0.42f, 0.58f, 0.42f + 0.16f * spaceEst.load()); // v16: shorter tail
+        rp.damping = jlimit(0.45f, 0.68f, 0.62f - 0.02f * brightGap.load()); // v16: darker tail (gap presence was 17.5% of gap power)
         rp.dryLevel = 0.0f; rp.width = 1.0f; rp.wetLevel = 1.0f; // wet-only; gain applied on the parallel add
         verb.setParameters(rp);
-        const float verbCap = md == 1 ? 0.06f : md == 2 ? 0.24f : 0.12f;
+        const float verbCap = md == 1 ? 0.05f : md == 2 ? 0.20f : 0.10f; // v16
         const float verbGain = jmin(verbCap, smReverb * fxAmt * 1.15f * space);
         const float verbHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 300.0f / float(sr)); // v13: 250->300 Hz, tail mud
         const float verbLpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 6000.0f / float(sr));
@@ -1365,13 +1410,14 @@ public:
             else verb.processMono(verbBuf.getWritePointer(0), chunk);
             // Duck uses the envelope at chunk end (blocks are short); wet add is
             // parallel, dry untouched.
-            const float vDuck = 1.0f / (1.0f + 1.6f * verbEnv);
+            const float vDuck = 1.0f / (1.0f + 1.8f * verbEnv); // v16
             for (int i = 0; i < chunk; ++i)
             {
                 float wetMonoSample = 0;
                 for (int c = 0; c < chans; ++c)
                 {
-                    const float wet = finiteClamp(verbBuf.getSample(c, i), -2.0f, 2.0f, 0.0f) * verbGain * vDuck;
+                    const float wet = finiteClamp(verbBuf.getSample(c, i), -2.0f, 2.0f, 0.0f) * verbGain * vDuck
+                        * (base + i < (int) gateCurve.size() ? gateCurve[(size_t) (base + i)] : wetGateGain); // v16 wet-return gate
                     buf.setSample(c, base + i, buf.getSample(c, base + i) + wet);
                     wetMonoSample += wet / float(chans);
                 }
@@ -1391,13 +1437,13 @@ public:
             for (int c = 0; c < chans; ++c)
             { const float a = dryAt(c, i), b = buf.getSample(c, i); d2 += a * a; w2 += b * b; }
         d2 /= double(n * chans); w2 /= double(n * chans);
-        const float k = 1.0f - std::exp(-float(n / (sr * 1.2)));
+        const float k = 1.0f - std::exp(-float(n / (sr * 0.8))); // v16: faster loud estimate (1.2 s lagged phrase level)
         const bool sounding = d2 > 1.0e-5 && w2 > 1.0e-7; // ~-50 dBFS RMS; hold estimates through silence
         // v14 loud-frame auto-level: wet energy in gaps is reverb/delay tails.
         // Measuring it traded loud phrases (-1.1 dB) for gap floor (+9.7 dB) --
         // integrated LUFS matched while the voice felt quiet/washed. Only
         // frames near the sounding level shape the estimate now.
-        const bool loudFrame = sounding && (dryE <= 0 || d2 >= 0.35 * dryE);
+        const bool loudFrame = sounding && (dryE <= 0 || d2 >= 0.5 * dryE); // v16: within 3 dB of loud only (was 4.6 dB, medium frames diluted it)
         if (loudFrame)
         {
             dryE = dryE > 0 ? dryE + k * (d2 - dryE) : d2;
@@ -1415,20 +1461,21 @@ public:
         float wanted = 1.0f;
         if (wetE > 0 && dryE > 0)
         {
-            const double targetDb = fitted ? 5.0 * amt : 2.0 * amt;
+            const double targetDb = fitted ? 5.0 * amt + 0.8 : 2.0 * amt; // v16: loud p95 was -1.0 dB vs usual; expander/wet-gate stop this raising gaps
             double targetPower = dryE * std::pow(10.0, targetDb / 10.0);
             if (fitted) targetPower = jmax(targetPower, 0.01585); // -18 dBFS RMS floor
-            wanted = jlimit(0.2f, 6.0f, float(std::sqrt(targetPower / wetE))); // +15.6 dB max makeup, not +18 into the limiter
+            wanted = jlimit(0.2f, 5.0f, float(std::sqrt(targetPower / wetE))); // v16: less makeup into limiter (was 6.0)
         }
         // Slew: fast only for first acquisition, then slow (up 0.7 s, down 0.35 s) and
         // frozen in silence once acquired -- no pumping between phrases. Coefficients are
         // per-sample from sr (the old fixed 0.00035/sample was a ~65 ms time constant).
-        const float slewTau = ! levelAcquired ? 0.06f : (wanted > autoGain ? 0.7f : 0.35f); // up faster than v9's 1.2 s: a quiet phrase must not stay buried
+        const float slewTau = ! levelAcquired ? 0.06f : (wanted > autoGain ? 0.45f : 0.30f); // v16 // up faster than v9's 1.2 s: a quiet phrase must not stay buried
         const float slew = 1.0f - std::exp(-1.0f / float(sr * slewTau));
         if (sounding && ! levelAcquired && std::abs(Decibels::gainToDecibels(wanted / jmax(0.001f, autoGain))) < 1.0f)
             levelAcquired = true;
         const float airCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 7000.0f / float(sr)); // v14: 7 kHz HP, air not presence
-        const float airLpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 10000.0f / float(sr)); // v14: 10 kHz LP, 12-16k fizz measured 3x reference
+        const float airLpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 10000.0f / float(sr)); // v14: 10 kHz LP
+        const float airLp2Coef = 1.0f - std::exp(-MathConstants<float>::twoPi * 10500.0f / float(sr)); // v16: 2nd LP stage, air stays 7-10k not fizz
         const float postCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 6500.0f / float(sr));
         const float sideHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 1800.0f / float(sr));
         const float sideLpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 7000.0f / float(sr));
@@ -1436,7 +1483,7 @@ public:
         // de-esser that runs AFTER drive and Air, which previously re-brightened
         // sibilance the first de-esser had already controlled (analysis s.5).
         const float guardAmt = jlimit(0.0f, 1.0f, 0.30f + 0.70f * jmax(smDeess, deessFloor));
-        const float guardThr = 0.50f - 0.10f * jlimit(0.0f, 1.0f, airEff);
+        const float guardThr = 0.46f - 0.10f * jlimit(0.0f, 1.0f, airEff); // v16: de-ess after air, slightly earlier (air lifted)
         const float guardAtk = 1.0f - std::exp(-1.0f / float(sr * 0.00075)), guardRel = 1.0f - std::exp(-1.0f / float(sr * 0.0075)); // v13: rate-correct, same taus at 44.1 kHz
         double o2 = 0;
         float outPk = 0;
@@ -1459,7 +1506,7 @@ public:
                 haas[(size_t) hPos] = wet * wdWet + sideLpLow * wdDry;
                 hPos = (hPos + 1) % (int) haas.size();
             }
-            if (sounding || ! levelAcquired) autoGain += slew * (wanted - autoGain); // hold through silence
+            if (loudFrame || ! levelAcquired) autoGain += slew * (wanted - autoGain); // v16: freeze auto-level in gaps (Claude), not just silence
             bypassMix += bypassK * ((off ? 1.0f : 0.0f) - bypassMix); // A/B crossfade, no click
             float guardTarget = 0;
             for (int c = 0; c < chans; ++c)
@@ -1467,15 +1514,44 @@ public:
                 float v = finiteClamp(buf.getSample(c, i) + (c == 0 ? side : -side), -4.0f, 4.0f, 0.0f);
                 airLow[c] += airCoef * (v - airLow[c]);
                 airBand[c] += airLpCoef * ((v - airLow[c]) - airBand[c]);
-                w[c] = (v + airG * airBand[c]) * autoGain * out;
+                airBand2[c] += airLp2Coef * (airBand[c] - airBand2[c]); // v16 2-pole air band
+                // v16: air 7-10k was 1.18% vs 2.2-3.0 target while gap air was
+                // 5.9% of gap power -- lift air on loud phrases only (dry-keyed),
+                // 1.7x knob gain, tails get 30% of it.
+                const float relDbA = i < (int) relCurve.size() ? relCurve[(size_t) i] : 0.0f;
+                const float airFactor = 0.3f + 0.7f * jlimit(0.0f, 1.0f, (relDbA + 14.0f) / 10.0f);
+                w[c] = (v + airG * 1.7f * airFactor * airBand2[c]) * autoGain * out * riderGain;
                 postLow[c] += postCoef * (w[c] - postLow[c]);
                 guardTarget = jmax(guardTarget, std::abs(w[c] - postLow[c]) / (std::abs(w[c]) + 0.001f));
             }
             sibPost += (guardTarget > sibPost ? guardAtk : guardRel) * (guardTarget - sibPost);
-            const float guardCut = jlimit(0.0f, 0.55f, jlimit(0.0f, 0.7f, (sibPost - guardThr) * 1.8f) * guardAmt);
+            // v16 loud rider + gap expander, dry-keyed (relCurve): loud phrases
+            // up to +1.5 dB*(0.4+0.6 Amount), gaps down to -6 dB*(same scale).
+            // Static autoGain/Vocal Volume raise gaps and phrases equally --
+            // that trade is exactly the v15 failure (LUFS matched, p95 -1.0,
+            // p10 +12.8). This gain is post auto-level measurement, so the
+            // auto-level cannot fight it. Smoothing 60 ms up / 160 ms down
+            // with 35 ms detector lookahead: onsets are not chopped, endings
+            // fade instead of cutting (120 ms hold is in the wet gate).
+            {
+                const float relDb = i < (int) relCurve.size() ? relCurve[(size_t) i] : 0.0f;
+                const float dynScale = 0.4f + 0.6f * amt;
+                const float riderDb = 1.5f * dynScale * jlimit(0.0f, 1.0f, (relDb + 9.0f) / 7.0f);
+                const float expDb = relDb < -13.0f ? jmax(-6.0f, 0.9f * (relDb + 13.0f)) * dynScale : 0.0f;
+                const float targetGain = Decibels::decibelsToGain(riderDb + expDb);
+                const float rk = 1.0f - std::exp(-1.0f / float(sr * (targetGain > riderGain ? 0.06 : 0.16)));
+                riderGain += rk * (targetGain - riderGain);
+            }
+            const float guardCut = jlimit(0.0f, 0.60f, jlimit(0.0f, 0.7f, (sibPost - guardThr) * 1.8f) * guardAmt); // v16 cap 0.55->0.60
             for (int c = 0; c < chans; ++c)
             {
                 w[c] -= guardCut * (w[c] - postLow[c]); // post-Air HF guard, wet path only
+                // v16 soft-clip crest shave before the limiter: rider/auto-level
+                // raise loud RMS, this stops the limiter cancelling it on peaks
+                // (and adds a little Nettspend-style saturation). Blend 0.35 at
+                // Amount 0.4-ish scale; bypass path below is untouched.
+                { const float clipBlend = 0.35f * (0.4f + 0.6f * amt);
+                  w[c] += clipBlend * (0.9f * std::tanh(w[c] / 0.9f) - w[c]); }
                 x[c] = w[c] + bypassMix * (dryAt(c, i) * matchGain - w[c]);
                 x[c] = finiteClamp(x[c], -2.0f, 2.0f, 0.0f);
             }
@@ -1622,13 +1698,13 @@ public:
         // references now fit near-full strength; soft ones stay soft.
         // Calibrated mapping (v11-hardness): Nettspend h~0.95 -> Tune 0.98,
         // Retune-4 stems h~0.83 -> 0.92, raw h~0.05 -> 0.57.
-        const float h = hardness.load(); return h >= 0.90f ? 1.0f : jlimit(0.55f, 1.0f, 0.55f + 0.45f * h); // v14: hard refs snap fully
+        const float h = hardness.load(); return h >= 0.85f ? 1.0f : jlimit(0.55f, 1.0f, 0.55f + 0.45f * h); // v16: hard snap from h>=0.85 (was 0.90)
     }
     int suggestedRetune() const
     {
         // v11: 30-26h suggested Retune 21 for Nettspend, far softer than the
         // reference character. Hard underground tuning lives at Retune 0-8.
-        return jlimit(0, 26, roundToInt(26.0f - 25.0f * hardness.load())); // Nettspend -> 2, Retune-4 stems -> 5, raw -> 25
+        return jlimit(0, 22, roundToInt(22.0f - 21.0f * hardness.load())); // v16: Nettspend h~0.95 -> 2, raw -> 21 (harder suggestions)
     }
     // Brightness gap in dB: mean (ref-mine) over 2-12 kHz minus mean over 300-1000 Hz,
     // from the mean-normalised profiles. Positive = reference brighter / less muddy than
@@ -1648,7 +1724,7 @@ public:
     // Harshness budget (analysis s.2/s.8): v9 still measured 3-7 kHz hot and
     // 7-16 kHz hot vs the vocal estimate, so Air is a small remainder only:
     // cap 0.25, gentler formula. The post-Air HF guard is the other half.
-    float fitAirLocked() const { const float g = brightnessGapLocked(); return g <= 0.0f ? 0.0f : jlimit(0.0f, 0.35f, 0.05f * g); } // v14: 7-10k air was light; de-ess floor rises with it
+    float fitAirLocked() const { const float g = brightnessGapLocked(); return g <= 0.0f ? 0.0f : jlimit(0.0f, 0.45f, 0.065f * g); } // v16: air still light (1.18 vs 2.2-3.0), de-ess floor rises with it
     // One coherent set of fit defaults, used by BOTH a fresh fit and Reset to fit so they
     // can never diverge again (v7 reset Air to 0 / De-ess 0.5 regardless of the song).
     // Estimates are capped for on-top use over the intact usual chain, but in
@@ -1671,7 +1747,7 @@ public:
         set(air, airFit);
         // Brighter fit = more sibilance risk = more de-ess (v9 did the opposite).
         // Floor stays real so fitted Air can never run unguarded.
-        set(deess, jlimit(0.55f, 0.65f, 0.55f + 0.30f * airFit)); // v14 // analysis s.8: sib peaks were +3.6 dB, de-ess must be real
+        set(deess, jlimit(0.58f, 0.68f, 0.58f + 0.30f * airFit)); // v16 // analysis s.8: sib peaks were +3.6 dB, de-ess must be real
         set(strength, suggestedStrength());
         set(retuneSpeed, float(suggestedRetune())); // panel + Built-in retune follow the reference hardness
         // Delay amount follows echo evidence (delayConf) and space, in an
@@ -1679,11 +1755,11 @@ public:
         // v13: delay amount follows echo EVIDENCE. The old 0.08 floor invented
         // audible delay on references with no echo at all; with no evidence it
         // now fits near-dry, with strong evidence up to the same 0.22 cap.
-        set(delayAmt, jlimit(0.03f, 0.16f, 0.03f + 0.04f * spaceEst.load() + 0.10f * delayConf.load())); // v14: less wash
+        set(delayAmt, jlimit(0.025f, 0.14f, 0.025f + 0.035f * spaceEst.load() + 0.09f * delayConf.load())); // v16: less wash
         set(width, jlimit(0.10f, 0.22f, 0.10f + 0.12f * widthEst.load())); // v14 // Lead wet/presence-side width; widthEst is full-mix, so cap it
         if (ref.valid)
         {
-            set(reverbAmt, jlimit(0.10f, 0.20f, 0.10f + 0.10f * ref.space)); // v14 // v13: drier floor for dry references; parallel send, dry stays 1.0
+            set(reverbAmt, jlimit(0.08f, 0.17f, 0.08f + 0.09f * ref.space)); // v16 // v13: drier floor for dry references; parallel send, dry stays 1.0
             // Crest is a weak distortion proxy (a loud mastered beat leaks in and
             // lowers it), so the drive estimate is bounded tighter than v8.
             set(driveAmt, jlimit(0.0f, 0.22f, (13.0f - ref.crest) / 20.0f)); // parallel + gentler: harmonics without mud refill/fizz
@@ -1995,7 +2071,7 @@ private:
         // Harshness guard: presence/air boost may not overshoot the reference.
         // Caps are the measured gap (vs 400 Hz-2 kHz) + a small margin,
         // hard-capped 2.5/3 dB pre-Amount, with no floors.
-        float presCap = 1.5f, airCap = 4.0f; // v14: presence overshot, 7-10k air light
+        float presCap = 0.8f, airCap = 5.0f; // v16: presence 6.88 vs 5.5-6.5 target, air 1.18 vs 2.2-3.0
         if (ready)
         {
             double pres = 0, airB = 0, mid = 0; int pn = 0, an = 0, mn = 0;
@@ -2010,8 +2086,8 @@ private:
             // Presence cap 2.5 dB / air cap 3 dB pre-Amount (analysis s.9.2):
             // v9 measured 3-7 kHz ~2.6 dB hot and 7-16 kHz ~2.1 dB hot vs the
             // vocal estimate even under the old 4.5/5 dB caps.
-            if (pn > 0 && mn > 0) presCap = jlimit(0.5f, 1.5f, float(pres / pn - mid / mn) + 1.0f);
-            if (an > 0 && mn > 0) airCap = jlimit(0.5f, 4.0f, float(airB / an - mid / mn) + 1.5f);
+            if (pn > 0 && mn > 0) presCap = jlimit(0.3f, 0.8f, float(pres / pn - mid / mn) + 0.4f); // v16
+            if (an > 0 && mn > 0) airCap = jlimit(0.5f, 5.0f, float(airB / an - mid / mn) + 2.2f); // v16
         }
         // Caps are the guardrail invariants (pre-Amount dB). Mud upper bounds
         // are NEGATIVE on purpose: the old code subtracted a mud bias and then
@@ -2026,13 +2102,13 @@ private:
             // ~0.35 dB at Amount 0.5). v11 still measured muddier than the
             // usual chain; Amount down remains the escape for a thin voice.
             if (hz < 120.0f)  return jlimit(-8.0f, -1.5f, g);  // sub/leak: cut only
-            if (hz < 300.0f)  return jlimit(-8.0f, -3.5f, g); // v14  // mud: cut, bias built into the cap
-            if (hz < 500.0f)  return jlimit(-6.0f, -2.5f, g); // v14: shoulder was biggest miss (~33% vs ~16%)  // mud shoulder
-            if (hz < 1000.0f) return jlimit(-1.0f, 3.0f, g); // v14: restore body   // body: protect it
-            if (hz < 3000.0f) return jlimit(-3.0f, 3.5f, g);   // clarity deficit band may lift
+            if (hz < 300.0f)  return jlimit(-8.0f, -4.5f, g); // v16 mud 15.9 vs <=13  // mud: cut, bias built into the cap
+            if (hz < 500.0f)  return jlimit(-6.0f, -3.8f, g); // v16 shoulder 28.8 (loud-frame 38.4) vs <=26  // mud shoulder
+            if (hz < 1000.0f) return jlimit(-0.5f, 3.0f, g); // v16 body floor raised (body was passing 25.3, keep it)   // body: protect it
+            if (hz < 3000.0f) return jlimit(-3.0f, 2.8f, g);   // v16 clarity 20.0 already high
             if (hz < 7000.0f) return jlimit(-3.0f, presCap, g);// presence: capped, no floor
             if (hz < 10000.0f) return jlimit(-3.0f, airCap, g); // 7-10k air may lift
-            return jlimit(-6.0f, 0.0f, g);                      // v14: 10k+ cut-only, fizz was 3x reference
+            return jlimit(-8.0f, -1.0f, g);                      // v16: 10k+ cut at least 1 dB, fizz 0.8 vs <=0.7
         };
         float gain[bands] {};
         if (ready)
@@ -2094,7 +2170,23 @@ private:
                 // under a lead is beat, not voice.
                 if (hz < 90.0f) gdb -= eqAmt * jmin(18.0f, 12.0f * std::log2(90.0f / hz));
                 // Fizz guard: measured 16k+ share was 25x the reference estimate.
-                if (hz > 12000.0f) gdb -= eqAmt * jmin(12.0f, 9.0f * std::log2(hz / 12000.0f)); // v14 deeper fizz guard
+                if (hz > 12000.0f) gdb -= eqAmt * jmin(14.0f, 12.0f * std::log2(hz / 12000.0f)); // v16 deeper fizz guard
+                // v16 explicit measured biases (pre-Amount, eqAmt-scaled; Claude
+                // centres 320 Hz / 4 kHz / 8 kHz shelf, sized from v15 shares:
+                // mud -0.9, shoulder loud-frame worst, presence -0.6 share-dB
+                // but gap-driven, air +3.4 share-dB). Caps alone may not bind
+                // if the fitted match asks for less, so these always apply
+                // when fitted. Offline FFT sim: mud 15.9->~14, shoulder
+                // 28.8->25.3, air 1.18->2.2, fizz 0.8->0.62 (pre tail-gate,
+                // which further cuts gap presence/air/fizz shares).
+                auto bump = [](float f, float centre, float widthOct)
+                { const float t = std::log2(f / centre) / widthOct; return std::exp(-0.5f * t * t); };
+                gdb -= eqAmt * (1.2f * bump(hz, 200.0f, 0.8f) + 2.0f * bump(hz, 320.0f, 0.9f));
+                gdb -= eqAmt * 1.9f * bump(hz, 4200.0f, 0.75f);
+                if (hz > 6500.0f)
+                    gdb += eqAmt * 2.4f * jlimit(0.0f, 1.0f, std::log2(hz / 6500.0f) / 0.47f)
+                                       * jlimit(0.0f, 1.0f, std::log2(14000.0f / hz) / 0.35f);
+                gdb = jlimit(-14.0f, 6.0f, gdb);
             }
             return ready ? gdb : 0.0f;
         };
@@ -2147,14 +2239,14 @@ private:
         conv.loadImpulseResponse(std::move(ir), sr, dsp::Convolution::Stereo::no, dsp::Convolution::Trim::no, dsp::Convolution::Normalise::no);
         // Gentler, higher threshold than v7 (mine.level-2 crushed an already-loud usual
         // chain into mud); ratio capped and scaled by Amount. Auto-level makes up level.
-        threshold = ready ? jlimit(-13.0f, -3.0f, mine.level + 12.0f) : 0.0f; // v14 gentler // +3 dB vs v9: dynamics were squashed (crest 8.1, LRA 2.6)
-        compRatio = ready ? 1.0f + lastAmount * jlimit(0.3f, 1.3f, (mine.range - ref.range) / 2.0f + 1.2f) : 1.0f; // v14 ratio cap 1.3 // v13: ratio cap 1.8->1.5, dynamics were squashed
+        threshold = ready ? jlimit(-11.0f, -2.0f, mine.level + 14.0f) : 0.0f; // v16 gentler still: comp was raising tails/squashing loud // +3 dB vs v9: dynamics were squashed (crest 8.1, LRA 2.6)
+        compRatio = ready ? 1.0f + lastAmount * jlimit(0.3f, 1.15f, (mine.range - ref.range) / 2.0f + 1.2f) : 1.0f; // v16 ratio cap 1.15 (v14 1.3)
         // Attack/release from the reference character: a punchy high-crest
         // reference keeps a slower attack (transients survive), a squashed
         // low-crest one gets a fast attack; a spacious reference gets a longer
         // release so gain does not pump against its own tail.
-        compAttack = ready ? jlimit(2.0f, 12.0f, 2.0f + (ref.crest - 8.0f) * 0.8f) : 5.0f;
-        compRelease = ready ? jlimit(55.0f, 110.0f, 60.0f + 50.0f * ref.space) : 90.0f; // v14 // shorter: gap floor was +15 dB vs usual (tails over-raised)
+        compAttack = ready ? jlimit(8.0f, 18.0f, 8.0f + (ref.crest - 8.0f) * 0.8f) : 12.0f; // v16: Claude ~15 ms attack, transients/loud RMS survive
+        compRelease = ready ? jlimit(45.0f, 85.0f, 48.0f + 37.0f * ref.space) : 70.0f; // v16 shorter release, less tail lift // shorter: gap floor was +15 dB vs usual (tails over-raised)
         fitReady = ready;
     }
 
@@ -2166,6 +2258,7 @@ private:
     AudioBuffer<float> tuneBuf, dryBuf, olaBuf, echo, song, verbBuf, verbDelay;
     std::vector<float> wsum;
     std::vector<float> take, haas, pitch, wetMono; // wetMono: delay+reverb wet sum, for wet-side width
+    std::vector<float> gateCurve, relCurve; // v16 per-sample wet-gate / detector relDb (prepared, audio thread only writes)
     SpinLock playLock;
     std::atomic<int> count { 0 };
     std::atomic<float> threshold { 0.0f }, compRatio { 1.0f }, compAttack { 5.0f }, compRelease { 90.0f };
@@ -2176,6 +2269,7 @@ private:
     float autoGain = 1, matchGain = 1, airLow[2] {}, airBand[2] {}, echoLow[2] {}, echoHpLow[2] {}, bypassMix = 0;
     float verbHpLow[2] {}, verbLpLow[2] {}, postLow[2] {}, driveState[2] {}, driveHpLow[2] {}, sideHpLow = 0, sideLpLow = 0;
     float sibPost = 0, duckEnv = 0, verbEnv = 0;
+    float envPow = 0, loudRefPow = 0, wetGateGain = 1.0f, riderGain = 1.0f, airBand2[2] {}; int gapHold = 0; // v16 detector/dynamics state
     int verbPos = 0;
     float inPeakEnv = 0, outPeakEnv = 0, grEnv = 0;
     float smAmt = 0.5f, smAir = 0, smDeess = 0, smDrive = 0, smReverb = 0, smDelay = 0, smWidth = 0, smGainDb = 0;
