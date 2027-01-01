@@ -2,7 +2,7 @@
 #include <juce_dsp/juce_dsp.h>
 using namespace juce;
 
-static constexpr int order = 11, N = 1 << order, bands = 28, W = 1024;
+static constexpr int order = 11, N = 1 << order, bands = 28, W = 1280;
 static float bandHz(int b) { return 60.0f * std::pow(16000.0f / 60.0f, b / float(bands - 1)); }
 struct Profile { float db[bands] {}; float level = -20, range = 0, space = 0, crest = 16; bool valid = false; };
 
@@ -228,7 +228,7 @@ public:
         knob(deess, "deess", "De-ess", 0, 1, 0.5f);
         knob(air, "air", "Air", 0, 1, 0.0f);
         addParameter(mode = new AudioParameterChoice({ "mode", 1 }, "Mode", { "Lead", "Double", "Adlib" }, 0));
-        addParameter(tuneMode = new AudioParameterChoice({ "tuneMode", 1 }, "Tuning mode", { "Built-in", "Auto-Tune Pro 11", "Off" }, 0));
+        addParameter(tuneMode = new AudioParameterChoice({ "tuneMode", 1 }, "Tuning mode", { "Built-in", "Auto-Tune Pro 11", "Off" }, 1)); // Pro 11 is the recommended/default mode
         MemoryBlock m;
         if (folder().getChildFile("voice.bin").loadFileAsData(m) && m.getSize() == sizeof(Profile)) m.copyTo(&mine, 0, sizeof(Profile));
         startTimerHz(10);
@@ -283,8 +283,8 @@ public:
             const float in = buf.getSample(0, i);
             if ((p & 1) != 0) { pitch[(size_t) pFill++] = 0.5f * (in + half); if (pFill == 2048) { detect(); std::copy(pitch.begin() + 256, pitch.end(), pitch.begin()); pFill = 1792; } }
             half = in;
-            ratio += 0.004f * (target - ratio);
-            mix += 0.002f * ((tune && target != 1.0f ? 1.0f : 0.0f) - mix);
+            ratio += 0.002f * (target - ratio);
+            mix += 0.001f * ((tune && target != 1.0f ? 1.0f : 0.0f) - mix);
             phase += (1.0f - ratio) / W; phase -= std::floor(phase);
             for (int c = 0; c < chans; ++c)
             {
@@ -354,7 +354,7 @@ public:
             wetE = wetE > 0 ? wetE + k * (w2 - wetE) : w2;
         }
         const bool fitted = fitReady;
-        const float wanted = fitted && wetE > 0 ? jlimit(0.125f, 8.0f, float(std::sqrt(dryE / wetE)) * Decibels::decibelsToGain(2.3f * amt)) : 1.0f;
+        const float wanted = fitted && wetE > 0 ? jlimit(0.125f, 8.0f, float(std::sqrt(dryE / wetE)) * Decibels::decibelsToGain(6.0f * amt)) : 1.0f;
         const float airCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 8000.0f / float(sr));
         double o2 = 0;
         for (int i = 0; i < n; ++i)
@@ -366,7 +366,7 @@ public:
                 haas[(size_t) hPos] = 0.5f * (buf.getSample(0, i) + buf.getSample(1, i));
                 hPos = (hPos + 1) % (int) haas.size();
             }
-            autoGain += 0.0002f * (wanted - autoGain);
+            autoGain += 0.00035f * (wanted - autoGain);
             for (int c = 0; c < chans; ++c)
             {
                 float v = buf.getSample(c, i) + (c == 0 ? side : -side);
@@ -514,7 +514,7 @@ public:
     {
         const ScopedLock sl(lock);
         MemoryOutputStream o(m, false);
-        o.writeInt(0x56460004);
+        o.writeInt(0x56460005);
         for (auto* p : getParameters()) o.writeFloat(p->getValue());
         o.write(&ref, sizeof(Profile)); o.write(&mine, sizeof(Profile));
         o.writeString(songName);
@@ -524,7 +524,7 @@ public:
     {
         MemoryInputStream in(data, (size_t) size, false);
         const int magic = size >= 4 ? in.readInt() : 0;
-        const int count_ = magic == 0x56460004 ? 15 : magic == 0x56460003 ? 14 : magic == 0x56460002 ? 10 : 0;
+        const int count_ = magic >= 0x56460004 ? 15 : magic == 0x56460003 ? 14 : magic == 0x56460002 ? 10 : 0;
         if (count_ == 0 || size < int(4 + count_ * 4 + 2 * sizeof(Profile))) return;
         for (int i = 0; i < count_; ++i) getParameters()[i]->setValueNotifyingHost(jlimit(0.0f, 1.0f, in.readFloat()));
         const ScopedLock sl(lock);
@@ -535,8 +535,8 @@ public:
         songName = in.readString();
         if (magic >= 0x56460003) { fitKey = in.readInt(); conf = in.readFloat(); cents = in.readFloat(); }
         else fitKey = -1;
-        if (magic == 0x56460004 && in.getNumBytesRemaining() >= 12) { hardness = in.readFloat(); widthEst = in.readFloat(); spaceEst = in.readFloat(); }
-        if (magic != 0x56460004 && ! tuneOn->get()) tuneMode->setValueNotifyingHost(tuneMode->convertTo0to1(2.0f)); // migrate old Tuning Off
+        if (magic >= 0x56460004 && in.getNumBytesRemaining() >= 12) { hardness = in.readFloat(); widthEst = in.readFloat(); spaceEst = in.readFloat(); }
+        if (magic < 0x56460004 && ! tuneOn->get()) tuneMode->setValueNotifyingHost(tuneMode->convertTo0to1(2.0f)); // migrate old Tuning Off
         suggest = false; dirty = true;
     }
 
@@ -559,22 +559,33 @@ private:
         const double rate = sr / 2;
         const int lo = int(rate / 700), hi = jmin(1000, int(rate / 70));
         float best = 0; int lag = 0; bool dipped = false;
+        float acv[1000] {};
         for (int t = lo; t < hi; ++t)
         {
             float ac = 0, e = 1.0e-9f;
             for (int i = 0; i < 1024; ++i) { ac += pitch[(size_t) i] * pitch[(size_t) (i + t)]; e += pitch[(size_t) i] * pitch[(size_t) i] + pitch[(size_t) (i + t)] * pitch[(size_t) (i + t)]; }
             float v = 2 * ac / e;
+            acv[t] = v;
             if (v < 0) dipped = true;
             if (dipped && v > best * 1.08f) { best = v; lag = t; }
         }
         target = 1.0f;
-        if (best < 0.7f || lag == 0) return;
-        const float note = 69.0f + 12.0f * std::log2(float(rate / lag) / 440.0f) - cents.load() / 100.0f;
+        if (best < 0.68f || lag == 0) { smoothNote = -1.0f; return; }
+        float fracLag = float(lag);
+        if (lag > lo && lag + 1 < hi)
+        {
+            const float a = acv[lag - 1], b = acv[lag], c = acv[lag + 1], den = a - 2.0f * b + c;
+            if (den < 0) fracLag += jlimit(-0.5f, 0.5f, 0.5f * (a - c) / den);
+        }
+        float note = 69.0f + 12.0f * std::log2(float(rate / fracLag) / 440.0f) - cents.load() / 100.0f;
+        if (smoothNote < 0 || std::abs(note - smoothNote) > 6.0f) smoothNote = note;
+        else smoothNote += 0.4f * (note - smoothNote);
+        note = smoothNote;
         const int sc = scale->getIndex(), mask = sc == 0 ? 0xAB5 : sc == 1 ? 0x5AD : 0xFFF;
         int snapped = roundToInt(note); float dist = 100;
         for (int m = int(note) - 2; m <= int(note) + 3; ++m)
             if ((mask >> ((m - key->getIndex() + 120) % 12) & 1) != 0 && std::abs(m - note) < dist) { dist = std::abs(m - note); snapped = m; }
-        target = std::pow(2.0f, strength->get() * (snapped - note) / 12.0f) + 1.0e-5f;
+        target = dist < 0.12f ? 1.0f : std::pow(2.0f, strength->get() * (snapped - note) / 12.0f) + 1.0e-5f; // deadband stops warble on near-in-tune notes
     }
 
     static void set(AudioParameterFloat* p, float v) { p->setValueNotifyingHost(p->convertTo0to1(v)); }
@@ -620,7 +631,7 @@ private:
                 float sum = 0; int c = 0;
                 for (int j = jmax(0, b - 1); j <= jmin(bands - 1, b + 1); ++j, ++c) sum += ref.db[j] - mine.db[j];
                 // limited so a dark voice isn't pushed into harshness or buried by low cuts
-                gain[b] = jlimit(bandHz(b) < 500 ? -6.0f : -9.0f, bandHz(b) < 2000 ? 5.0f : 9.0f, sum / c) * lastAmount;
+                gain[b] = jlimit(bandHz(b) < 500 ? -6.0f : -9.0f, bandHz(b) < 2000 ? 5.0f : 9.0f, sum / c + (bandHz(b) > 1500.0f && bandHz(b) < 7000.0f ? 1.5f : 0.0f)) * lastAmount;
             }
         std::vector<float> d(2 * N);
         for (int k = 0; k <= N / 2; ++k)
@@ -636,7 +647,7 @@ private:
         for (int i = 0; i < N; ++i)
             ir.setSample(0, i, d[(size_t) ((i + N / 2) % N)] * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / N)));
         conv.loadImpulseResponse(std::move(ir), sr, dsp::Convolution::Stereo::no, dsp::Convolution::Trim::no, dsp::Convolution::Normalise::no);
-        threshold = ready ? mine.level : 0.0f;
+        threshold = ready ? mine.level - 2.0f : 0.0f;
         compRatio = ready ? 1.0f + lastAmount * jlimit(1.0f, 5.0f, (mine.range - ref.range) / 2.0f + 2.0f) : 1.0f;
         fitReady = ready;
     }
@@ -657,7 +668,7 @@ private:
     int fitKey = -1;
     std::atomic<bool> suggest { false };
     double sr = 44100, songRate = 44100, playPos = 0;
-    float lastAmount = 0, phase = 0, ratio = 1, target = 1, mix = 0, sib = 0, lowState = 0, half = 0;
+    float lastAmount = 0, phase = 0, ratio = 1, target = 1, mix = 0, sib = 0, lowState = 0, half = 0, smoothNote = -1.0f;
     int pos = 0, ePos = 0, hPos = 0, pFill = 0, newKey = -1;
     ThreadPool pool { 1 };
 };
