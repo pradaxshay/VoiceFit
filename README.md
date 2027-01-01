@@ -1,12 +1,14 @@
-# VoiceFit v2
+# VoiceFit v3
 
-Use: put it first on your vocal's mixer track. Open a song, press Learn my voice, sing dry for 10-30 s
-(stop the beat on that track), press Stop. Adjust Amount and the knobs. Bypass compares with your dry voice.
+Use: last effect that changes level on the vocal insert. Open a song, Learn (once; your voice is remembered),
+adjust, A/B with Bypass (level matched after a few seconds of singing).
 
-Real: EQ match, compression, output level, soft clipper, reverb/delay/distortion/width effects, key and scale
-control, presets, saved settings.
-Approximate: vocal isolation (keeps centred sound, so kick, snare, bass and synths can leak in; used for analysis only),
-key detection, reverb and distortion guesses, de-esser, autotune (may warble or miss notes).
-Not done: delay is fixed at 250 ms and not measured or tempo synced; reverb decay is fixed; stereo width is
-not measured; no AI separation. The song audio and waveform are not saved with the project (the analysis is).
-Needs later: an AI separation model and a better pitch engine.
+Real: EQ match, compression, auto level aiming about +2 dB over dry at Amount 0.76, limiter at -1.2 dBFS with
+inter-sample peak estimate, matched bypass, remembered voice, auto-named presets, knobs, reset, Lead/Double/Adlib.
+Approximate: vocal isolation (centred sound only, drums/bass/synths leak in), key, confidence score and tuning
+offset, autotune (may warble), reverb/distortion/de-ess settings, true-peak estimate, level targets.
+Not matched from the song: delay time and amount, reverb decay, stereo width, vocal effects such as pitch or formant
+changes. Song audio is not saved in presets or projects.
+Relative key does not change which notes the tuner allows.
+Presets and voice: user app data folder, VoiceFit. Refitting a song overwrites its preset.
+Needs later: AI vocal separation and a better pitch engine.

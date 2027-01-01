@@ -79,43 +79,120 @@ static std::vector<float> isolate(const AudioBuffer<float>& in, double sr)
     return out;
 }
 
-// Returns key 0-11 plus 12 if minor
-static int findKey(const AudioBuffer<float>& in, double sr)
+struct KeyGuess { int key = 0; float conf = 0, cents = 0; };
+static KeyGuess findKey(const std::vector<float>& x, double sr)
 {
     const int size = 8192;
     dsp::FFT fft(13);
     std::vector<float> d(2 * size);
-    float chroma[12] {};
-    for (int s = 0; s + size <= in.getNumSamples(); s += size)
+    std::vector<std::pair<float, float>> peaks; // MIDI note, strength
+    for (int s = 0; s + size <= (int) x.size(); s += size / 2)
     {
         std::fill(d.begin(), d.end(), 0.0f);
-        for (int i = 0; i < size; ++i)
-            d[i] = in.getSample(0, s + i) * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size));
+        for (int i = 0; i < size; ++i) d[i] = x[(size_t) (s + i)] * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / size));
         fft.performFrequencyOnlyForwardTransform(d.data());
-        for (int k = int(55 * size / sr); k < int(1760 * size / sr); ++k)
-            if (k > 0) chroma[((roundToInt(69 + 12 * std::log2(k * sr / size / 440.0)) % 12) + 12) % 12] += d[k];
+        for (int k = jmax(2, int(80 * size / sr)); k < int(1760 * size / sr); ++k)
+            if (d[k] > 1.0f && d[k] > d[k - 1] && d[k] >= d[k + 1])
+            {
+                float a = std::log(d[k - 1] + 1.0e-9f), b = std::log(d[k]), c = std::log(d[k + 1] + 1.0e-9f), den = a - 2 * b + c;
+                double bin = k + (den < 0 ? 0.5 * (a - c) / den : 0.0);
+                peaks.push_back({ float(69 + 12 * std::log2(bin * sr / size / 440.0)), std::sqrt(d[k]) });
+            }
     }
+    float sx = 0, sy = 0;
+    for (auto& p : peaks) { float a = MathConstants<float>::twoPi * p.first; sx += p.second * std::cos(a); sy += p.second * std::sin(a); }
+    const float offset = std::atan2(sy, sx) / MathConstants<float>::twoPi;
+    float chroma[12] {};
+    for (auto& p : peaks) chroma[((roundToInt(p.first - offset) % 12) + 12) % 12] += p.second;
     const float prof[2][12] = { { 6.35f,2.23f,3.48f,2.33f,4.38f,4.09f,2.52f,5.19f,2.39f,3.66f,2.29f,2.88f },
                                 { 6.33f,2.68f,3.52f,5.38f,2.60f,3.53f,2.54f,4.75f,3.98f,2.69f,3.34f,3.17f } };
-    float total = 0; for (float v : chroma) total += v / 12;
-    int best = 0; float bestScore = -1.0e30f;
+    float mc = 0; for (float v : chroma) mc += v / 12;
+    float score[24] {};
     for (int m = 0; m < 2; ++m)
         for (int k = 0; k < 12; ++k)
         {
-            float mean = 0, xy = 0, yy = 0;
-            for (float v : prof[m]) mean += v / 12;
-            for (int i = 0; i < 12; ++i) { float y = prof[m][i] - mean; xy += (chroma[(i + k) % 12] - total) * y; yy += y * y; }
-            if (xy / std::sqrt(yy) > bestScore) { bestScore = xy / std::sqrt(yy); best = k + 12 * m; }
+            float mp = 0, xy = 0, xx = 1.0e-9f, yy = 0;
+            for (float v : prof[m]) mp += v / 12;
+            for (int i = 0; i < 12; ++i) { float y = prof[m][i] - mp, c = chroma[(i + k) % 12] - mc; xy += c * y; xx += c * c; yy += y * y; }
+            score[k + 12 * m] = xy / std::sqrt(xx * yy);
         }
-    return best;
+    int best = 0;
+    for (int i = 1; i < 24; ++i) if (score[i] > score[best]) best = i;
+    const int rel = best < 12 ? (best + 9) % 12 + 12 : (best - 12 + 3) % 12;
+    float second = -1;
+    for (int i = 0; i < 24; ++i) if (i != best && i != rel) second = jmax(second, score[i]);
+    const float margin = score[best] - second;
+    if (score[best] - score[rel] < 0.05f && chroma[rel % 12] > chroma[best % 12]) best = rel;
+    return { best, jlimit(0.0f, 1.0f, margin / 0.15f), offset * 100.0f };
 }
+
+// ---LIMITER---
+// Lookahead limiter with 4x inter-sample peak estimate
+struct Limiter
+{
+    std::vector<float> line[2], req, held, hist[2];
+    float taps[3][8] {};
+    int A = 96, dp = 0, gp = 0;
+    float ceil = 0.871f, rel = 0.0003f, follow = 1; // -1.2 dBFS
+    double sum = 0;
+    int latency() const { return A - 1 + 4; }
+    void prepare(double sr)
+    {
+        A = std::max(8, int(sr * 0.002)); rel = 1.0f - std::exp(-1.0f / float(sr * 0.08));
+        for (int c = 0; c < 2; ++c) { line[c].assign((size_t) latency(), 0.0f); hist[c].assign(8, 0.0f); }
+        req.assign((size_t) A, 1.0f); held.assign((size_t) A, 1.0f);
+        sum = A; follow = 1; dp = gp = 0;
+        for (int p = 0; p < 3; ++p)
+            for (int k = 0; k < 8; ++k)
+            {
+                double t = 3.14159265358979 * (k - 3 - 0.25 * (p + 1));
+                taps[p][k] = float(std::sin(t) / t * (0.5 + 0.5 * std::cos(t / 4.0)));
+            }
+    }
+    void process(float* x, int chans)
+    {
+        float peak = 0;
+        for (int c = 0; c < chans; ++c)
+        {
+            auto& h = hist[c];
+            for (int k = 0; k < 7; ++k) h[(size_t) k] = h[(size_t) (k + 1)];
+            h[7] = x[c];
+            peak = std::max(peak, std::max(std::abs(h[3]), std::abs(h[4])));
+            for (int p = 0; p < 3; ++p)
+            {
+                float v = 0;
+                for (int k = 0; k < 8; ++k) v += taps[p][k] * h[(size_t) k];
+                peak = std::max(peak, std::abs(v));
+            }
+        }
+        req[(size_t) gp] = peak > ceil ? ceil / peak : 1.0f;
+        float low = 1;
+        for (float v : req) low = std::min(low, v);
+        follow = std::min(low, follow + rel * (1.0f - follow));
+        sum += follow - held[(size_t) gp];
+        held[(size_t) gp] = follow;
+        gp = (gp + 1) % A;
+        const float g = float(sum / A);
+        for (int c = 0; c < chans; ++c)
+        {
+            const float out = line[c][(size_t) dp];
+            line[c][(size_t) dp] = x[c];
+            x[c] = std::max(-ceil, std::min(ceil, out * g));
+        }
+        dp = (dp + 1) % latency();
+    }
+};
+// ---END---
 
 class VoiceFit : public AudioProcessor, private Timer
 {
 public:
-    AudioParameterFloat *amount, *reverbAmt, *delayAmt, *driveAmt, *width, *gainDb;
+    AudioParameterFloat *amount, *reverbAmt, *delayAmt, *driveAmt, *width, *gainDb, *strength, *deess, *air;
     AudioParameterBool *tuneOn, *bypass;
-    AudioParameterChoice *key, *scale;
+    AudioParameterChoice *key, *scale, *mode;
+    std::atomic<bool> isolated { false };
+    std::atomic<float> conf { 0 }, cents { 0 };
+    std::atomic<int> saved { 0 };
     CriticalSection lock;                  // never taken on the audio thread
     Profile ref, mine;
     std::vector<float> wave;
@@ -137,6 +214,12 @@ public:
         addParameter(bypass = new AudioParameterBool({ "bypass", 1 }, "Bypass", false));
         addParameter(key = new AudioParameterChoice({ "key", 1 }, "Key", { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" }, 0));
         addParameter(scale = new AudioParameterChoice({ "scale", 1 }, "Scale", { "Major", "Minor", "Chromatic" }, 0));
+        knob(strength, "strength", "Tune strength", 0, 1, 1.0f);
+        knob(deess, "deess", "De-ess", 0, 1, 0.5f);
+        knob(air, "air", "Air", 0, 1, 0.0f);
+        addParameter(mode = new AudioParameterChoice({ "mode", 1 }, "Mode", { "Lead", "Double", "Adlib" }, 0));
+        MemoryBlock m;
+        if (folder().getChildFile("voice.bin").loadFileAsData(m) && m.getSize() == sizeof(Profile)) m.copyTo(&mine, 0, sizeof(Profile));
         startTimerHz(10);
     }
     ~VoiceFit() override { stopTimer(); pool.removeAllJobs(true, 20000); }
@@ -156,9 +239,10 @@ public:
         haas.assign(size_t(rate * 0.012) + 1, 0.0f);
         take.assign(size_t(rate * 30), 0.0f);
         pitch.assign(2048, 0.0f);
+        lim.prepare(rate); dryE = wetE = outE = 0; autoGain = matchGain = 1;
         pos = ePos = hPos = pFill = count = 0;
         phase = mix = sib = half = 0; ratio = target = 1; lowState = 0;
-        setLatencySamples(W / 2 + N / 2);
+        setLatencySamples(W / 2 + N / 2 + lim.latency());
         rebuild();
     }
     void releaseResources() override {}
@@ -217,19 +301,21 @@ public:
             lowState += coef * (x - lowState);
             float high = x - lowState;
             sib += 0.01f * (std::abs(high) / (std::abs(x) + 0.001f) - sib);
-            float cut = jlimit(0.0f, 0.6f, (sib - 0.6f) * 2.0f) * amt;
+            float cut = jlimit(0.0f, 0.6f, (sib - 0.5f) * 2.0f) * deess->get() * 2.0f;
             for (int c = 0; c < chans; ++c) buf.setSample(c, i, buf.getSample(c, i) - cut * high);
         }
         comp.setThreshold(threshold); comp.setRatio(compRatio);
         comp.process(ctx);
-        const float make = Decibels::decibelsToGain(makeup.load()), drive = 1.0f + 12.0f * driveAmt->get() * amt;
-        const float dl = delayAmt->get() * amt * 0.6f, wd = width->get() * amt * 0.5f;
+        const int md = mode->getIndex();
+        const float space = md == 1 ? 0.4f : md == 2 ? 1.5f : 1.0f, echoes = md == 1 ? 0.3f : md == 2 ? 1.8f : 1.0f;
+        const float drive = 1.0f + 12.0f * driveAmt->get() * amt;
+        const float dl = delayAmt->get() * amt * 0.6f * echoes, wd = width->get() * amt * (md == 1 ? 0.0f : md == 2 ? 0.8f : 0.5f);
         const int eLen = echo.getNumSamples(), dTime = int(sr * 0.25);
         for (int i = 0; i < n; ++i)
         {
             for (int c = 0; c < chans; ++c)
             {
-                float x = buf.getSample(c, i) * make;
+                float x = buf.getSample(c, i);
                 x = std::tanh(x * drive) / std::sqrt(drive);
                 float e = echo.getSample(c, (ePos - dTime + eLen) % eLen);
                 echo.setSample(c, ePos, x + e * 0.35f);
@@ -239,28 +325,52 @@ public:
         }
         Reverb::Parameters rp;
         rp.roomSize = 0.55f; rp.damping = 0.5f; rp.dryLevel = 0.5f; rp.width = 1.0f;
-        rp.wetLevel = reverbAmt->get() * amt * 0.4f;
+        rp.wetLevel = jmin(1.0f, reverbAmt->get() * amt * 0.4f * space);
         verb.setParameters(rp);
         if (chans == 2) verb.processStereo(buf.getWritePointer(0), buf.getWritePointer(1), n);
         else verb.processMono(buf.getWritePointer(0), n);
-        const float out = Decibels::decibelsToGain(gainDb->get());
+        const float out = Decibels::decibelsToGain(gainDb->get()), airG = air->get();
         const int latency = W / 2 + N / 2;
+        auto dryAt = [&](int c, int i) { return dryBuf.getSample(c, (pos + i - latency + 16384) & 8191); };
+        double d2 = 0, w2 = 0;
+        for (int i = 0; i < n; ++i) { float a = dryAt(0, i), b = buf.getSample(0, i); d2 += a * a; w2 += b * b; }
+        d2 /= n; w2 /= n;
+        const float k = 1.0f - std::exp(-float(n / (sr * 1.5)));
+        const bool sounding = d2 > 3.0e-5 && w2 > 1.0e-7; // hold the level through silence
+        if (sounding)
+        {
+            dryE = dryE > 0 ? dryE + k * (d2 - dryE) : d2;
+            wetE = wetE > 0 ? wetE + k * (w2 - wetE) : w2;
+        }
+        const bool fitted = fitReady;
+        const float wanted = fitted && wetE > 0 ? jlimit(0.125f, 8.0f, float(std::sqrt(dryE / wetE)) * Decibels::decibelsToGain(2.3f * amt)) : 1.0f;
+        const float airCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 8000.0f / float(sr));
+        double o2 = 0;
         for (int i = 0; i < n; ++i)
         {
-            float side = 0;
+            float side = 0, x[2] {}, w[2] {};
             if (chans == 2)
             {
                 side = haas[(size_t) hPos] * wd;
                 haas[(size_t) hPos] = 0.5f * (buf.getSample(0, i) + buf.getSample(1, i));
                 hPos = (hPos + 1) % (int) haas.size();
             }
+            autoGain += 0.0002f * (wanted - autoGain);
             for (int c = 0; c < chans; ++c)
             {
-                float x = (buf.getSample(c, i) + (c == 0 ? side : -side)) * out;
-                if (off) x = dryBuf.getSample(c, (pos + i - latency + 16384) & 8191);
-                else if (std::abs(x) > 0.7f) x = std::copysign(0.7f + 0.25f * std::tanh((std::abs(x) - 0.7f) / 0.25f), x);
-                buf.setSample(c, i, x);
+                float v = buf.getSample(c, i) + (c == 0 ? side : -side);
+                airLow[c] += airCoef * (v - airLow[c]);
+                w[c] = (v + airG * (v - airLow[c])) * autoGain * out;
+                x[c] = off ? dryAt(c, i) * matchGain : w[c];
             }
+            lim.process(x, chans);
+            o2 += x[0] * x[0];
+            for (int c = 0; c < chans; ++c) buf.setSample(c, i, x[c]);
+        }
+        if (sounding && ! off)
+        {
+            outE = outE > 0 ? outE + k * (o2 / n - outE) : o2 / n;
+            if (dryE > 0) matchGain = jlimit(0.125f, 8.0f, float(std::sqrt(outE / dryE)));
         }
         pos = p;
         const SpinLock::ScopedTryLockType tl(playLock);
@@ -271,7 +381,8 @@ public:
             {
                 int a = int(playPos);
                 if (a >= song.getNumSamples()) { playing = false; break; }
-                for (int c = 0; c < chans; ++c) buf.setSample(c, i, song.getSample(jmin(c, song.getNumChannels() - 1), a) * 0.7f);
+                const auto& src = isolated && iso.getNumSamples() > a ? iso : song;
+                for (int c = 0; c < chans; ++c) buf.setSample(c, i, src.getSample(jmin(c, src.getNumChannels() - 1), a) * 0.7f);
                 playPos += step;
             }
         }
@@ -286,7 +397,7 @@ public:
             AudioFormatManager formats;
             formats.registerBasicFormats();
             std::unique_ptr<AudioFormatReader> r(formats.createReaderFor(file));
-            Profile p; AudioBuffer<float> b; int k = 0;
+            Profile p; AudioBuffer<float> b, v; KeyGuess k;
             if (r != nullptr && r->sampleRate > 0 && r->lengthInSamples > 8192)
             {
                 int len = (int) jmin((int64) r->lengthInSamples, (int64) (r->sampleRate * 240));
@@ -294,7 +405,8 @@ public:
                 r->read(&b, 0, len, 0, true, true);
                 auto vocal = isolate(b, r->sampleRate);
                 p = analyse(vocal.data(), len, r->sampleRate);
-                k = findKey(b, r->sampleRate);
+                k = findKey(vocal, r->sampleRate);
+                v.setSize(1, len); v.copyFrom(0, 0, vocal.data(), len);
             }
             {
                 const ScopedLock sl(lock);
@@ -304,11 +416,11 @@ public:
                     wave.assign(400, 0.0f);
                     for (int i = 0; i < 400; ++i)
                         wave[(size_t) i] = b.getMagnitude(int((int64) i * b.getNumSamples() / 400), b.getNumSamples() / 400);
-                    newKey = k; suggest = true; dirty = true;
+                    fitKey = newKey = k.key; conf = k.conf; cents = k.cents; suggest = true; dirty = true;
                 }
                 else error = "Couldn't read enough vocal from that file";
             }
-            if (p.valid) { const SpinLock::ScopedLockType s(playLock); std::swap(song, b); songRate = r->sampleRate; playPos = 0; }
+            if (p.valid) { const SpinLock::ScopedLockType s(playLock); std::swap(song, b); std::swap(iso, v); songRate = r->sampleRate; playPos = 0; }
             busy = 0;
         });
     }
@@ -326,29 +438,83 @@ public:
         {
             auto p = analyse(take.data(), count, sr);
             const ScopedLock sl(lock);
-            if (p.valid) { mine = p; error = {}; suggest = true; dirty = true; }
+            if (p.valid) { mine = p; error = {}; suggest = true; dirty = true; folder().createDirectory(); folder().getChildFile("voice.bin").replaceWithData(&p, sizeof(Profile)); }
             else error = "Too quiet or short, try Relearn";
             busy = 0;
         });
     }
 
+    static File folder() { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("VoiceFit"); }
+    static File presets() { return folder().getChildFile("Presets"); }
+    void savePreset()
+    {
+        String name;
+        { const ScopedLock sl(lock); name = File::createLegalFileName(songName); }
+        if (name.isEmpty()) return;
+        MemoryBlock m;
+        getStateInformation(m);
+        presets().createDirectory();
+        presets().getChildFile(name + ".voicefit").replaceWithData(m.getData(), m.getSize());
+        ++saved;
+    }
+    void loadPreset(const File& f)
+    {
+        MemoryBlock m;
+        if (! f.loadFileAsData(m)) return;
+        Profile voice;
+        { const ScopedLock sl(lock); voice = mine; }
+        setStateInformation(m.getData(), (int) m.getSize());
+        const ScopedLock sl(lock);
+        if (voice.valid) { mine = voice; dirty = true; }   // your latest voice wins
+    }
+    void resetToFit()
+    {
+        const ScopedLock sl(lock);
+        set(amount, 0.76f); set(delayAmt, 0.08f); set(width, 0.2f); set(gainDb, 0); set(strength, 1); set(deess, 0.5f); set(air, 0);
+        if (ref.valid)
+        {
+            set(reverbAmt, 0.08f + 0.35f * ref.space);
+            set(driveAmt, jlimit(0.0f, 0.5f, (15.0f - ref.crest) / 12.0f));
+        }
+        if (fitKey >= 0)
+        {
+            key->setValueNotifyingHost(key->convertTo0to1(float(fitKey % 12)));
+            scale->setValueNotifyingHost(scale->convertTo0to1(float(fitKey / 12)));
+        }
+    }
+    void flipKey()
+    {
+        const int s = scale->getIndex();
+        if (s > 1) return;
+        const int k = (key->getIndex() + (s == 1 ? 3 : 9)) % 12;
+        key->setValueNotifyingHost(key->convertTo0to1(float(k)));
+        scale->setValueNotifyingHost(scale->convertTo0to1(float(1 - s)));
+    }
     void getStateInformation(MemoryBlock& m) override
     {
         const ScopedLock sl(lock);
         MemoryOutputStream o(m, false);
-        o.writeInt(0x56460002);
+        o.writeInt(0x56460003);
         for (auto* p : getParameters()) o.writeFloat(p->getValue());
         o.write(&ref, sizeof(Profile)); o.write(&mine, sizeof(Profile));
         o.writeString(songName);
+        o.writeInt(fitKey); o.writeFloat(conf); o.writeFloat(cents);
     }
     void setStateInformation(const void* data, int size) override
     {
         MemoryInputStream in(data, (size_t) size, false);
-        if (size < int(4 + getParameters().size() * 4 + 2 * sizeof(Profile)) || in.readInt() != 0x56460002) return;
-        for (auto* p : getParameters()) p->setValueNotifyingHost(jlimit(0.0f, 1.0f, in.readFloat()));
+        const int magic = size >= 4 ? in.readInt() : 0;
+        const int count_ = magic == 0x56460003 ? 14 : magic == 0x56460002 ? 10 : 0;
+        if (count_ == 0 || size < int(4 + count_ * 4 + 2 * sizeof(Profile))) return;
+        for (int i = 0; i < count_; ++i) getParameters()[i]->setValueNotifyingHost(jlimit(0.0f, 1.0f, in.readFloat()));
         const ScopedLock sl(lock);
-        in.read(&ref, sizeof(Profile)); in.read(&mine, sizeof(Profile));
+        Profile r, v;
+        in.read(&r, sizeof(Profile)); in.read(&v, sizeof(Profile));
+        ref = r;
+        if (v.valid) mine = v;
         songName = in.readString();
+        if (magic == 0x56460003) { fitKey = in.readInt(); conf = in.readFloat(); cents = in.readFloat(); }
+        else fitKey = -1;
         suggest = false; dirty = true;
     }
 
@@ -381,18 +547,19 @@ private:
         }
         target = 1.0f;
         if (best < 0.7f || lag == 0) return;
-        const float note = 69.0f + 12.0f * std::log2(float(rate / lag) / 440.0f);
+        const float note = 69.0f + 12.0f * std::log2(float(rate / lag) / 440.0f) - cents.load() / 100.0f;
         const int sc = scale->getIndex(), mask = sc == 0 ? 0xAB5 : sc == 1 ? 0x5AD : 0xFFF;
         int snapped = roundToInt(note); float dist = 100;
         for (int m = int(note) - 2; m <= int(note) + 3; ++m)
             if ((mask >> ((m - key->getIndex() + 120) % 12) & 1) != 0 && std::abs(m - note) < dist) { dist = std::abs(m - note); snapped = m; }
-        target = std::pow(2.0f, (snapped - note) / 12.0f) + 1.0e-5f;
+        target = std::pow(2.0f, strength->get() * (snapped - note) / 12.0f) + 1.0e-5f;
     }
 
     static void set(AudioParameterFloat* p, float v) { p->setValueNotifyingHost(p->convertTo0to1(v)); }
 
     void timerCallback() override
     {
+        bool fresh = false;
         if (suggest.exchange(false))
         {
             const ScopedLock sl(lock);
@@ -406,9 +573,11 @@ private:
             {
                 set(reverbAmt, 0.08f + 0.35f * ref.space);
                 set(driveAmt, jlimit(0.0f, 0.5f, (15.0f - ref.crest) / 12.0f));
+                fresh = mine.valid;
             }
         }
         if (dirty || std::abs(lastAmount - amount->get()) > 0.005f) rebuild();
+        if (fresh) savePreset();
     }
 
     void rebuild()
@@ -441,7 +610,7 @@ private:
         conv.loadImpulseResponse(std::move(ir), sr, dsp::Convolution::Stereo::no, dsp::Convolution::Trim::no, dsp::Convolution::Normalise::no);
         threshold = ready ? mine.level : 0.0f;
         compRatio = ready ? 1.0f + lastAmount * jlimit(1.0f, 5.0f, (mine.range - ref.range) / 2.0f + 2.0f) : 1.0f;
-        makeup = ready ? jlimit(0.0f, 18.0f, -14.0f - mine.level) * lastAmount : 0.0f;
+        fitReady = ready;
     }
 
     dsp::Convolution conv;
@@ -451,7 +620,13 @@ private:
     std::vector<float> take, haas, pitch;
     SpinLock playLock;
     std::atomic<int> count { 0 };
-    std::atomic<float> threshold { 0.0f }, compRatio { 1.0f }, makeup { 0.0f };
+    std::atomic<float> threshold { 0.0f }, compRatio { 1.0f };
+    Limiter lim;
+    AudioBuffer<float> iso;
+    std::atomic<bool> fitReady { false };
+    double dryE = 0, wetE = 0, outE = 0;
+    float autoGain = 1, matchGain = 1, airLow[2] {};
+    int fitKey = -1;
     std::atomic<bool> suggest { false };
     double sr = 44100, songRate = 44100, playPos = 0;
     float lastAmount = 0, phase = 0, ratio = 1, target = 1, mix = 0, sib = 0, lowState = 0, half = 0;
@@ -465,12 +640,12 @@ public:
     explicit Editor(VoiceFit& v) : AudioProcessorEditor(v), p(v)
     {
         for (Component* c : std::initializer_list<Component*> { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load,
-                                                               &tune, &bypass, &key, &scale, &status })
+                                                               &tune, &bypass, &key, &scale, &status, &source, &flip, &reset, &modeBox, &list })
             addAndMakeVisible(c);
         const char* names[] = { "Song", "Presets", "Voice" };
         for (int i = 0; i < 3; ++i) { tabs[i].setButtonText(names[i]); tabs[i].onClick = [this, i] { tab = i; resized(); repaint(); }; }
-        AudioParameterFloat* params[] = { p.amount, p.reverbAmt, p.delayAmt, p.driveAmt, p.width, p.gainDb };
-        for (int i = 0; i < 6; ++i)
+        AudioParameterFloat* params[] = { p.amount, p.reverbAmt, p.delayAmt, p.driveAmt, p.width, p.gainDb, p.strength, p.deess, p.air };
+        for (int i = 0; i < 9; ++i)
         {
             addAndMakeVisible(knobs[i]); addAndMakeVisible(labels[i]);
             knobs[i].setSliderStyle(Slider::RotaryHorizontalVerticalDrag);
@@ -482,6 +657,14 @@ public:
         key.addItemList(p.key->choices, 1); scale.addItemList(p.scale->choices, 1);
         ka = std::make_unique<ComboBoxParameterAttachment>(*p.key, key);
         sc = std::make_unique<ComboBoxParameterAttachment>(*p.scale, scale);
+        modeBox.addItemList(p.mode->choices, 1);
+        mo = std::make_unique<ComboBoxParameterAttachment>(*p.mode, modeBox);
+        source.onClick = [this] { p.isolated = ! p.isolated; };
+        flip.onClick = [this] { p.flipKey(); };
+        reset.onClick = [this] { p.resetToFit(); };
+        list.setTextWhenNothingSelected("Choose a preset");
+        list.onChange = [this] { if (list.getSelectedId() > 0) p.loadPreset(files[list.getSelectedId() - 1]); };
+        refresh();
         tune.setClickingTogglesState(true); bypass.setClickingTogglesState(true);
         ta = std::make_unique<ButtonParameterAttachment>(*p.tuneOn, tune);
         ba = std::make_unique<ButtonParameterAttachment>(*p.bypass, bypass);
@@ -490,11 +673,10 @@ public:
         open.onClick = [this] { choose("*.wav;*.mp3;*.flac;*.aif;*.m4a", false, [this](File f) { p.loadSong(f); }); };
         play.onClick = [this] { p.togglePlay(); };
         learn.onClick = [this] { p.toggleLearn(); };
-        save.onClick = [this] { choose("*.voicefit", true, [this](File f)
-            { MemoryBlock m; p.getStateInformation(m); f.withFileExtension("voicefit").replaceWithData(m.getData(), m.getSize()); }); };
+        save.onClick = [this] { p.savePreset(); };
         load.onClick = [this] { choose("*.voicefit", false, [this](File f)
-            { MemoryBlock m; if (f.loadFileAsData(m)) p.setStateInformation(m.getData(), (int) m.getSize()); }); };
-        setSize(600, 440);
+            { p.loadPreset(f); }); };
+        setSize(600, 550);
         startTimerHz(10);
         timerCallback();
     }
@@ -515,7 +697,7 @@ public:
                 g.fillRect(16.0f + float(i) * 1.42f, 120.0f - p.wave[i] * 45.0f, 1.0f, p.wave[i] * 90.0f + 1.0f);
         }
         else if (tab == 1)
-            g.drawText("Save the fitted chain, key and knobs under any name, or load one.", 16, 60, 568, 30, Justification::centred);
+            g.drawText("Presets save themselves by song name after a fit. Save updates this one.", 16, 60, 568, 30, Justification::centred);
         else
         {
             g.drawText(p.mine.valid ? "Your voice, low to high. Level " + String(p.mine.level, 1) + " dB, range " + String(p.mine.range, 1) + " dB"
@@ -534,11 +716,17 @@ public:
         for (int i = 0; i < 3; ++i) tabs[i].setBounds(330 + i * 86, 10, 82, 26);
         open.setBounds(16, 180, 90, 28); play.setBounds(112, 180, 90, 28); learn.setBounds(208, 180, 140, 28);
         bypass.setBounds(484, 180, 100, 28); status.setBounds(16, 214, 568, 24);
-        tune.setBounds(16, 248, 100, 28); key.setBounds(124, 248, 80, 28); scale.setBounds(210, 248, 120, 28);
-        save.setBounds(190, 110, 100, 30); load.setBounds(310, 110, 100, 30);
-        for (int i = 0; i < 6; ++i) { labels[i].setBounds(12 + i * 96, 295, 96, 20); knobs[i].setBounds(12 + i * 96, 315, 96, 105); }
+        tune.setBounds(16, 248, 90, 28); key.setBounds(112, 248, 64, 28); scale.setBounds(180, 248, 100, 28);
+        flip.setBounds(284, 248, 100, 28); modeBox.setBounds(390, 248, 90, 28); reset.setBounds(486, 248, 100, 28);
+        list.setBounds(140, 96, 320, 28); save.setBounds(190, 134, 100, 30); load.setBounds(310, 134, 100, 30);
+        source.setBounds(354, 180, 124, 28);
+        for (int i = 0; i < 9; ++i)
+        {
+            const int x = 12 + (i % 5) * 115, y = 286 + (i / 5) * 128;
+            labels[i].setBounds(x, y, 110, 20); knobs[i].setBounds(x, y + 20, 110, 100);
+        }
         open.setVisible(tab == 0); play.setVisible(tab == 0);
-        learn.setVisible(tab != 1); save.setVisible(tab == 1); load.setVisible(tab == 1);
+        source.setVisible(tab == 0); list.setVisible(tab == 1); learn.setVisible(tab != 1); save.setVisible(tab == 1); load.setVisible(tab == 1);
     }
 private:
     void choose(const String& pattern, bool saving, std::function<void(File)> done)
@@ -548,14 +736,24 @@ private:
                              | FileBrowserComponent::canSelectFiles,
                              [done](const FileChooser& f) { if (f.getResult() != File()) done(f.getResult()); });
     }
+    void refresh()
+    {
+        seen = p.saved;
+        files = VoiceFit::presets().findChildFiles(File::findFiles, false, "*.voicefit");
+        list.clear(dontSendNotification);
+        for (int i = 0; i < files.size(); ++i) list.addItem(files[i].getFileNameWithoutExtension(), i + 1);
+    }
     void timerCallback() override
     {
+        if (seen != p.saved) refresh();
+        source.setButtonText(p.isolated ? "Hear: Isolated" : "Hear: Original");
         {
             const ScopedLock sl(p.lock);
             status.setText(p.busy == 1 ? "Pulling out the vocal" : p.busy == 2 ? "Fitting to your voice"
                            : p.learning ? "Waiting for your voice: sing dry, then press Stop"
                            : p.error.isNotEmpty() ? p.error : ! p.ref.valid ? "Open or drop a song"
-                           : ! p.mine.valid ? "Waiting for your voice: press Learn" : "Fitted to your voice", dontSendNotification);
+                           : ! p.mine.valid ? "Waiting for your voice: press Learn" : "Fitted to your voice  |  key confidence " + String(roundToInt(p.conf * 100)) + "%, tuning "
+                              + String(roundToInt(p.cents.load())) + " cents", dontSendNotification);
             learn.setButtonText(p.learning ? "Stop" : p.mine.valid ? "Relearn" : "Learn my voice");
         }
         play.setButtonText(p.playing ? "Stop song" : "Play");
@@ -564,10 +762,13 @@ private:
     }
     VoiceFit& p;
     int tab = 0;
-    TextButton tabs[3], open { "Open" }, play, learn, save { "Save" }, load { "Load" }, tune, bypass { "Bypass" };
-    ComboBox key, scale;
-    Label status, labels[6];
-    Slider knobs[6];
+    TextButton tabs[3], open { "Open" }, play, learn, source, flip { "Relative key" }, reset { "Reset to fit" }, save { "Save" }, load { "Load" }, tune, bypass { "Bypass" };
+    ComboBox key, scale, modeBox, list;
+    Array<File> files;
+    int seen = 0;
+    std::unique_ptr<ComboBoxParameterAttachment> mo;
+    Label status, labels[9];
+    Slider knobs[9];
     OwnedArray<SliderParameterAttachment> sa;
     std::unique_ptr<ComboBoxParameterAttachment> ka, sc;
     std::unique_ptr<ButtonParameterAttachment> ta, ba;
