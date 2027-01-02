@@ -3,6 +3,48 @@
 #include <cstdio> // v20: snprintf in region-drag label helper
 using namespace juce;
 
+// v21 (offline, NOT built/installed/heard): Shayan on v20: getting better,
+// keep improving, add more functions/buttons that help. (1) Presence/air
+// pulled back partway: v20 loud presence 8.38-9.34% / air 1.98-2.06% vs
+// targets 3.5-5.5 / 0.8-1.6, v19 was 2.85-3.28 / 0.48-0.59, so the dynamic
+// lift increment is roughly halved (soft brightScale, pres coeff
+// 0.72->0.48, Air fit slope/cap and loud air mult down, static pres/air
+// caps and air shelf down, de-ess/guard/brake thresholds a touch lower) --
+// aim midway, not back to dark; the v20 de-esser envelope detector stays.
+// (2) Gaps tightened (v20 p10 +3.6..+4.3 dB washed): expander coeff/cap
+// up, wet-gate floor/hold/close down, duck floors down + release slower,
+// gap presence duck + HF tail cut deeper, air gap knee later. Smoothing,
+// hold and 35 ms lookahead unchanged in kind so tails fade, not chop.
+// (3) Nettspend-vs-Function divergence: mappings that saturated both fits
+// to identical knobs (Air 0.68 cap, Reverb 0.17 cap, Delay 0.07, De-ess
+// 0.78) are rescaled so measured estimator differences pass through; the
+// space decay window extends 24->36 frames and space unclamps to 1.25 so
+// two wet references no longer both pin at space=1. Delay now weights echo
+// confidence more (measured conf 0.31 vs 0.16), Width/Formant/comp slopes
+// widen. No estimator values invented: if two references truly measure the
+// same, their knobs still match. Refit required to land new fit defaults.
+// (4) New real controls, appended params only (24 -> 29, old IDs/order
+// kept), state magic 0x56460012; v20 state (0x56460011, 24 params) loads
+// with neutral trim defaults, older states as before. More-controls panel
+// (button in the empty flip/mode/reset row slot): Brightness, Gap Cleanup,
+// Width Trim, Echo/Space Trim, Punch -- all wired to DSP and saved in
+// state/presets. A/B Bypass button relabelled (existing level-matched
+// bypass param, crossfaded). Save-fit button in the panel calls the
+// existing preset save; load stays on the Presets tab. Fresh fit preserves
+// trims (user taste); Reset to fit restores neutral trims. Manual beat key
+// never overwritten; both tuning modes and big Vocal Volume unchanged.
+// v21 compare (Shayan 03:37): Ref button cycles Song / Vocal solo / Vocal
+// dry-ish, Play ref previews it level-matched to his fitted vocal output
+// (stop = back to his fitted vocal: sequential A/B), A/B Bypass = his dry
+// vocal. Vocal solo uses the existing basic coherence isolation (beat
+// leaks; Spleeter bundle ~95-110 MB is still his pending decision, no
+// weights downloaded). Dry-ish is approximate de-processing only (tail
+// gate + HF tame + level match): baked reverb/comp/tune in the reference
+// cannot truly be removed, and the UI tooltip says so. Extras (03:38
+// latitude, More panel only): Undo fit knobs (param snapshot before a
+// fresh fit/Reset; beat key/scale excluded from restore), Export preset
+// to a .voicefit file, fit-confidence readout. No new params.
+
 // v20 (offline, NOT built/installed/heard): region drag UI on the Song-tab
 // waveform, on top of the exact v19 source (217,639 bytes, sha256
 // 3dc822d6400567769bae6c154de98cd98f7d1389a4db9576f5aff7541a382f29,
@@ -187,7 +229,7 @@ static void sanitizeProfile(Profile& p)
     for (auto& v : p.db) v = finiteClamp(v, -40.0f, 40.0f, 0.0f);
     p.level = finiteClamp(p.level, -60.0f, 0.0f, -20.0f);
     p.range = finiteClamp(p.range, 0.0f, 24.0f, 0.0f);
-    p.space = finiteClamp(p.space, 0.0f, 1.0f, 0.0f);
+    p.space = finiteClamp(p.space, 0.0f, 1.25f, 0.0f); // v21: space unclamped past 1 so two wet refs can diverge
     p.crest = finiteClamp(p.crest, 3.0f, 30.0f, 16.0f);
     bool anyBand = false; for (auto v : p.db) anyBand = anyBand || std::abs(v) > 0.01f;
     p.valid = p.valid && anyBand; // v15: corrupt zero profile must not claim a fit
@@ -575,12 +617,12 @@ static Profile analyse(const float* x, int len, double sr, float* delayOut = nul
     // level has fallen 12 dB. Slow fall = wet/long tail. Median over offsets, robust to drums.
     {
         std::vector<float> decays;
-        for (size_t i = 2; i + 24 < seq.size(); ++i)
+        for (size_t i = 2; i + 36 < seq.size(); ++i) // v21: 36-frame window (~830 ms); 24 pinned both refs at the cap
         {
             if (seq[i] < -32 || seq[i] < seq[i - 1] || seq[i] < seq[i + 1]) continue; // local peak, loud
             if (seq[i + 6] > seq[i] - 4) continue;                                    // must actually end
-            int t = 24;
-            for (int j = 1; j <= 24; ++j) if (seq[i + (size_t) j] < seq[i] - 12) { t = j; break; }
+            int t = 36;
+            for (int j = 1; j <= 36; ++j) if (seq[i + (size_t) j] < seq[i] - 12) { t = j; break; }
             decays.push_back(float(t));
             i += 12;
         }
@@ -588,14 +630,14 @@ static Profile analyse(const float* x, int len, double sr, float* delayOut = nul
         {
             std::sort(decays.begin(), decays.end());
             float med = decays[decays.size() / 2]; // frames to -12 dB: ~4 dry, ~18 wet
-            p.space = jlimit(0.0f, 1.0f, (med - 4.0f) / 20.0f); // v20: /14 saturated both references at space=1 (med>=18); /20 keeps med 18->0.70, 24->1.0 so space can diverge (consumers recalibrated, refit required)
+            p.space = jlimit(0.0f, 1.25f, (med - 4.0f) / 26.0f); // v21: med 18->0.54, 24->0.77, 30->1.0, 36->1.23; consumers recalibrated, refit required
         }
         else
         {
             float fall = 0; int falls = 0;
             for (size_t i = 1; i < seq.size(); ++i)
                 if (seq[i - 1] > -40 && seq[i] < seq[i - 1] - 1) { fall += jmin(20.0f, seq[i - 1] - seq[i]); ++falls; }
-            p.space = falls > 0 ? jlimit(0.0f, 1.0f, (8.0f - fall / falls) / 6.0f) : 0.0f;
+            p.space = falls > 0 ? jlimit(0.0f, 1.25f, (8.0f - fall / falls) / 6.0f) : 0.0f; // v21: same unclamp on the fallback
         }
         // Echo time, method A: strongest envelope autocorrelation lag in
         // 120-450 ms, if it stands out. Gate fix (v20 design): accept only
@@ -910,6 +952,76 @@ static std::vector<float> isolate(const AudioBuffer<float>& in, double sr, bool 
         float gain = jlimit(1.0f, 2.818f, float(0.9 * std::sqrt(midSq / isoSq)));
         if (isoPeak > 0 && isoPeak * gain > 0.99f) gain = jmax(0.7f, 0.99f / isoPeak);
         for (auto& v : out) v *= gain;
+    }
+    return out;
+}
+
+// v21 reference compare helpers (pool thread only, never audio thread).
+// Loud-phrase RMS: 90th percentile of 50 ms block RMS, so sparse vocals
+// level-match on phrases, not on silence between them.
+static float loudRmsOf(const float* x, int len, double sr)
+{
+    if (x == nullptr || len <= 0) return 0.0f;
+    const int blk = jmax(64, int(sr * 0.05));
+    std::vector<float> blocks;
+    blocks.reserve(size_t(len / blk + 1));
+    for (int i = 0; i < len; i += blk)
+    {
+        double sq = 0; const int m = jmin(blk, len - i);
+        for (int j = 0; j < m; ++j) sq += double(x[i + j]) * x[i + j];
+        blocks.push_back(float(std::sqrt(sq / jmax(1, m))));
+    }
+    if (blocks.empty()) return 0.0f;
+    const size_t idx = size_t(0.90 * double(blocks.size() - 1));
+    std::nth_element(blocks.begin(), blocks.begin() + (std::ptrdiff_t) idx, blocks.end());
+    return blocks[idx];
+}
+// Approximate de-processing of the isolated reference vocal ("dry-ish"):
+// tail gate (expander keyed on its own envelope, 30 ms lookahead offline),
+// gentle presence/air tame and 120 Hz highpass, RMS-matched to the solo.
+// This only reduces baked space/brightness; reverb, compression and tuning
+// printed into the reference recording cannot truly be removed.
+static std::vector<float> deprocessRef(const std::vector<float>& in, double sr)
+{
+    const int len = int(in.size());
+    std::vector<float> out((size_t) len, 0.0f), gain((size_t) len, 1.0f);
+    if (len == 0 || ! (sr > 0)) return out;
+    const float envK = 1.0f - std::exp(-1.0f / float(sr * 0.025));
+    const float refUpK = 1.0f - std::exp(-1.0f / float(sr * 0.40));
+    const float refDnK = 1.0f - std::exp(-1.0f / float(sr * 4.0));
+    float envPow = 0, loudRefPow = 0;
+    for (int i = 0; i < len; ++i)
+    {
+        const float x = finiteClamp(in[(size_t) i], -4.0f, 4.0f, 0.0f);
+        envPow += envK * (x * x - envPow);
+        loudRefPow += (envPow > loudRefPow ? refUpK : refDnK) * (envPow - loudRefPow);
+        const float relDb = loudRefPow > 1.0e-9f ? 10.0f * std::log10(jmax(1.0e-9f, envPow) / loudRefPow) : 0.0f;
+        const float t = jlimit(0.0f, 1.0f, (relDb + 24.0f) / 14.0f); // phrases (rel > -10) untouched, deep tails gated
+        gain[(size_t) i] = 0.22f + 0.78f * t * t * (3.0f - 2.0f * t); // floor 0.22: tails sink ~13 dB, never chopped to silence
+    }
+    const int look = jmax(0, int(sr * 0.03));
+    const float hpK = 1.0f - std::exp(-MathConstants<float>::twoPi * 120.0f / float(sr));
+    const float lpK = 1.0f - std::exp(-MathConstants<float>::twoPi * 6500.0f / float(sr));
+    float hpLow = 0, lpLow = 0, gSm = 1.0f;
+    const float gOpenK = 1.0f - std::exp(-1.0f / float(sr * 0.008));
+    const float gCloseK = 1.0f - std::exp(-1.0f / float(sr * 0.045));
+    double inSq = 0, outSq = 0;
+    for (int i = 0; i < len; ++i)
+    {
+        const float x = finiteClamp(in[(size_t) i], -4.0f, 4.0f, 0.0f);
+        hpLow += hpK * (x - hpLow);
+        const float hp = x - hpLow;
+        lpLow += lpK * (hp - lpLow);
+        const float tamed = hp - 0.35f * (hp - lpLow); // gentle presence/air flatten, not a dull blanket
+        const float gT = gain[(size_t) jmin(len - 1, i + look)];
+        gSm += (gT > gSm ? gOpenK : gCloseK) * (gT - gSm);
+        out[(size_t) i] = tamed * gSm;
+        inSq += double(x) * x; outSq += double(out[(size_t) i]) * out[(size_t) i];
+    }
+    if (inSq > 0 && outSq > 0)
+    {
+        const float match = jlimit(0.5f, 2.0f, float(std::sqrt(inSq / outSq)));
+        for (auto& v : out) v = finiteClamp(v * match, -1.5f, 1.5f, 0.0f);
     }
     return out;
 }
@@ -1421,8 +1533,15 @@ public:
     AudioParameterFloat *retuneSpeed, *flexTune, *humanize, *vibrato, *formant, *tracking, *tuneMix;
     AudioParameterChoice *voiceType;
     AudioParameterBool *autoKey;
+    // v21 More-controls trims (appended params 25-29, state magic
+    // 0x56460012; v20/older states load with these neutral defaults).
+    // Brightness/Width/Echo/Punch are -50..+50 trims around the fitted
+    // sound (0 = fitted); Gap Cleanup 0..100, 50 = v21 baseline tightening,
+    // 0 = looser (near v20), 100 = extra tight. All wired in processBlock.
+    AudioParameterFloat *brightness, *gapCleanup, *widthTrim, *echoTrim, *punch;
     std::atomic<int> fitKeyAtomic { -1 };
-    std::atomic<bool> isolated { false };
+    std::atomic<int> refHear { 0 }; // v21 compare: 0 reference song, 1 vocal solo (basic isolation), 2 vocal dry-ish (approx de-processed)
+    std::atomic<float> refLoudRms[3] { { 0.0f }, { 0.0f }, { 0.0f } }; // v21 loud-phrase RMS per refHear mode, for level-matched preview
     std::atomic<float> conf { 0 }, cents { 0 }, hardness { 0.5f }, widthEst { 0.2f }, spaceEst { 0.5f }, delayEst { 0.25f }, brightGap { 0 }, delayConf { 0 };
     std::atomic<float> refSat { 0 }, mineSat { 0 }, refCent { 0 }, mineCent { 0 }, refSib { 0 }, mineSib { 0 }, refClip { 0 }; // v19 copy estimates
     std::atomic<float> delayFb { 0 }, tempoMs { 0 }; // echo fix: fitted feedback (0 = space-derived), tempo beat ms (0 = none)
@@ -1472,6 +1591,11 @@ public:
         knob(tuneMix, "tuneMix", "Tune Mix", 0, 100, 100);
         addParameter(voiceType = new AudioParameterChoice({ "voiceType", 1 }, "Voice Type", { "Soprano", "Alto / Tenor", "Low Male", "Instrument" }, 1));
         addParameter(autoKey = new AudioParameterBool({ "autoKey", 1 }, "Auto Key", false));
+        knob(brightness, "brightness", "Brightness", -50, 50, 0);
+        knob(gapCleanup, "gapCleanup", "Gap Cleanup", 0, 100, 50);
+        knob(widthTrim, "widthTrim", "Width Trim", -50, 50, 0);
+        knob(echoTrim, "echoTrim", "Echo/Space Trim", -50, 50, 0);
+        knob(punch, "punch", "Punch", -50, 50, 0);
         MemoryBlock m;
         if (folder().getChildFile("voice.bin").loadFileAsData(m) && m.getSize() == sizeof(Profile))
         { m.copyTo(&mine, 0, sizeof(Profile)); sanitizeProfile(mine); }
@@ -1523,6 +1647,7 @@ public:
         // no zipper when a knob/automation moves (see processBlock).
         smAmt = amount->get(); smAir = air->get(); smDeess = deess->get(); smDrive = driveAmt->get();
         smReverb = reverbAmt->get(); smDelay = delayAmt->get(); smWidth = width->get(); smGainDb = gainDb->get();
+        smBright = brightness->get(); smGap = gapCleanup->get(); smWidthTrim = widthTrim->get(); smEchoTrim = echoTrim->get(); smPunch = punch->get(); // v21 trims start at saved values, no glide on load
         for (int i = 0; i <= 4096; ++i) // grain windows by table lookup, not cos() per sample per grain
             hannTable[(size_t) i] = 0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * float(i) / 4096.0f);
         pitchLow = voiceConf = 0; noteCount = candCount = 0; lastSnapped = candSnapped = -999; candSincePos = -1.0; lastVoicedPos = -1.0e9; smoothNote = -1.0f;
@@ -1569,6 +1694,7 @@ public:
         bypassMix = bypass->get() ? 1.0f : 0.0f;
         smAmt = amount->get(); smAir = air->get(); smDeess = deess->get(); smDrive = driveAmt->get();
         smReverb = reverbAmt->get(); smDelay = delayAmt->get(); smWidth = width->get(); smGainDb = gainDb->get();
+        smBright = brightness->get(); smGap = gapCleanup->get(); smWidthTrim = widthTrim->get(); smEchoTrim = echoTrim->get(); smPunch = punch->get(); // v21 trims start at saved values, no glide on load
     }
     void stopPreview() { const SpinLock::ScopedLockType s(playLock); playing = false; } // v18: tab/panel auto-stop
     bool isBusesLayoutSupported(const BusesLayout& l) const override
@@ -1596,6 +1722,18 @@ public:
         smDeess += smK * (deess->get() - smDeess);  smDrive += smK * (driveAmt->get() - smDrive);
         smReverb += smK * (reverbAmt->get() - smReverb); smDelay += smK * (delayAmt->get() - smDelay);
         smWidth += smK * (width->get() - smWidth);  smGainDb += smK * (gainDb->get() - smGainDb);
+        smBright += smK * (brightness->get() - smBright); smGap += smK * (gapCleanup->get() - smGap);
+        smWidthTrim += smK * (widthTrim->get() - smWidthTrim); smEchoTrim += smK * (echoTrim->get() - smEchoTrim);
+        smPunch += smK * (punch->get() - smPunch);
+        // v21 trim factors (neutral at defaults): Brightness scales the
+        // dynamic presence/air lift 0.4x..1.6x; Gap Cleanup scales gap
+        // tightening 0.7x..1.3x around the v21 baseline at 50; Width/Echo
+        // trims scale their wet/side amounts 0.5x..1.5x (caps scale too, so
+        // +trim is never cap-blocked); Punch moves comp threshold/ratio.
+        const float brightTrim = 1.0f + 0.012f * smBright;
+        const float gapAmt = 0.7f + 0.006f * smGap;
+        const float widthTrimF = 1.0f + 0.01f * smWidthTrim;
+        const float echoTrimF = 1.0f + 0.01f * smEchoTrim;
         const float amt = smAmt;
         {   // Input peak meter: if this clips, nothing downstream can un-clip it.
             float pk = 0;
@@ -1777,7 +1915,7 @@ public:
         const float coef = 1.0f - std::exp(-MathConstants<float>::twoPi * 5500.0f / float(sr));
         const float deessFloor = 0.35f * jlimit(0.0f, 1.0f, (airEff - 0.10f) / 0.20f);
         const float deessAmt = jmax(smDeess, deessFloor) * (0.6f + 0.4f * amt);
-        const float sibThr = 0.20f - 0.08f * jlimit(0.0f, 1.0f, airEff); // Claude envelope detector, threshold recalibrated on Shayan's real stem (loud ratio median 0.11, sibilant median 0.17/p95 0.41; Claude synthetic sibilant 0.52 read far hotter, his 0.30 base cut only 5% of loud samples and let sibilant HF p95 rise +2.9 dB vs old in sim; 0.20 base: +1.6 dB, presence/air retained, cut duty 15% loud vs 99.5% old)
+        const float sibThr = 0.19f - 0.08f * jlimit(0.0f, 1.0f, airEff) - 0.0006f * smBright; // v21: a touch more de-ess (v20 overshot bright); Brightness up relaxes it slightly, down tightens // Claude envelope detector, threshold recalibrated on Shayan's real stem (loud ratio median 0.11, sibilant median 0.17/p95 0.41; Claude synthetic sibilant 0.52 read far hotter, his 0.30 base cut only 5% of loud samples and let sibilant HF p95 rise +2.9 dB vs old in sim; 0.20 base: +1.6 dB, presence/air retained, cut duty 15% loud vs 99.5% old)
         const float envAtk = 1.0f - std::exp(-1.0f / float(sr * 0.001)), envRel = 1.0f - std::exp(-1.0f / float(sr * 0.015)), guardEnvRel = 1.0f - std::exp(-1.0f / float(sr * 0.012)); // Claude merge: de-esser/guard envelope taus
         const float sibAtk = 1.0f - std::exp(-1.0f / float(sr * 0.00113)), sibRel = 1.0f - std::exp(-1.0f / float(sr * 0.0113)); // v13: was fixed per-sample (rate-dependent)
         for (int i = 0; i < n; ++i)
@@ -1802,7 +1940,7 @@ public:
             const float cut = jlimit(0.0f, cap, jlimit(0.0f, 0.7f, (sib - sibThr) * 4.0f) * deessAmt * 1.9f);
             for (int c = 0; c < chans; ++c) buf.setSample(c, i, buf.getSample(c, i) - cut * high[c]);
         }
-        comp.setThreshold(threshold); comp.setRatio(compRatio);
+        comp.setThreshold(threshold - 0.05f * smPunch); comp.setRatio(jmax(1.0f, compRatio.load() * (1.0f + 0.005f * smPunch))); // v21 Punch: +50 = threshold -2.5 dB, ratio x1.25 (more squash/upfront); -50 = gentler
         comp.setAttack(compAttack.load()); comp.setRelease(compRelease.load()); // fitted in rebuild()
         comp.process(ctx);
         const int md = mode->getIndex();
@@ -1817,12 +1955,12 @@ public:
         const float driveHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 400.0f / float(sr)); // v16: drive delta HP 300->400 Hz, less mud/shoulder refill
         // Delay wet: audible but capped/filtered/ducked. Fitted knob ~0.12 at
         // Amount 0.5 now lands ~0.10 wet (-20 dB) instead of 0.024 (-32 dB).
-        const float dlCap = (md == 1 ? 0.034f : md == 2 ? 0.136f : 0.048f + 0.032f * spaceEst.load() + 0.021f * delayConf.load()); // v20: Lead cap fitted by space+echo evidence (was flat 0.064 for both refs when delayConf=0); tighter wet gate owns gaps
-        const float dl = jmin(dlCap, smDelay * fxAmt * 1.2f * echoes);
+        const float dlCap = (md == 1 ? 0.034f : md == 2 ? 0.136f : 0.042f + 0.034f * spaceEst.load() + 0.030f * delayConf.load()) * echoTrimF; // v21: cap fitted by space+echo evidence on the unclamped space scale, Echo Trim scales cap+amount
+        const float dl = jmin(dlCap, smDelay * fxAmt * 1.2f * echoes * echoTrimF); // v21 Echo/Space Trim
         // Width: wet-side + presence-side only (see final loop); dry lead and
         // everything under ~1.8 kHz stay centred. Double near-centred, Adlib widest.
-        const float wdWet = jmin(0.38f, smWidth * fxAmt * (md == 1 ? 0.45f : md == 2 ? 1.70f : 1.05f)); // v17: side/mid measured -19.3 (too narrow, target -18..-14) and the deeper wet gate eats more side: wet-side up ~+3 dB
-        const float wdDry = smWidth * fxAmt * (md == 1 ? 0.14f : md == 2 ? 0.65f : 0.42f); // v17: dry presence-side up too (wet side alone is gate-dependent); lead body/low stays centred
+        const float wdWet = jmin(0.38f * widthTrimF, smWidth * fxAmt * (md == 1 ? 0.45f : md == 2 ? 1.70f : 1.05f) * widthTrimF); // v21 Width Trim scales amount+cap
+        const float wdDry = smWidth * fxAmt * (md == 1 ? 0.14f : md == 2 ? 0.65f : 0.42f) * widthTrimF; // v21 Width Trim; lead body/low stays centred
         const int eLen = echo.getNumSamples(), dTime = jlimit(1, eLen - 1, int(sr * delayEst.load()));
         // Repeats are band-limited 250 Hz-5 kHz (Claude HP 250; LP kept under
         // his 7 kHz because v16 gap wash was already 16% presence / 5% fizz;
@@ -1834,7 +1972,7 @@ public:
         // unity-gain one-poles is unconditionally stable.
         const float fbFit = delayFb.load();
         const float echoFb = fbFit > 0.0f ? jlimit(0.10f, 0.55f, fbFit) // tail-bump measured feedback; 0.55x1.15 crossfeed eigenvalue 0.63 < 1, stable
-                                          : jlimit(0.10f, 0.50f, 0.10f + 0.38f * spaceEst.load()); // v20: wider fitted decay on the unclamped space scale (0.70->0.37, 1.0->0.48; 0.50x1.15 crossfeed eigenvalue 0.58 < 1)
+                                          : jlimit(0.10f, 0.50f, 0.08f + 0.36f * spaceEst.load()); // v21: fitted decay on unclamped space (0.54->0.27, 0.77->0.36, 1.23->0.50 cap; stability cap unchanged)
         const float echoCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 5000.0f / float(sr)); // merge: brighter repeats under loud phrases (loud presence/air measured dark), gap gate + HF cut keep tails down
         const float echoHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 250.0f / float(sr)); // Claude wet HP 250
         // v16 dry-keyed lookahead detector: envelope of the INPUT (usual-chain
@@ -1851,18 +1989,19 @@ public:
         const float refUpK = 1.0f - std::exp(-1.0f / float(sr * 0.40));
         const float refDnK = 1.0f - std::exp(-1.0f / float(sr * 4.0));
         const float gateOpenK = 1.0f - std::exp(-1.0f / float(sr * 0.008)); // v17: faster open (35 ms lookahead already protects the onset)
-        const float gateCloseK = 1.0f - std::exp(-1.0f / float(sr * 0.05)); // v20: close 90 -> 50 ms (v19 p10 still ~5 dB hot; 35 ms lookahead + 35 ms hold still protect endings, expander smoothing guards bodies)
+        const float gateCloseK = 1.0f - std::exp(-1.0f / float(sr * (0.055f - 0.00026f * smGap))); // v21: close 42 ms at Gap Cleanup 50 (55 ms at 0, 29 ms at 100); lookahead+hold still protect endings
         // v18 P0: dynamics are Amount-proportional, Amount 0 = no dynamics.
         // dynScale reaches 1 at the reference Amount 0.40 (full boundary-gap
         // attack there, as simulated) and saturates above it, so raising
         // Amount for more EQ/space cannot deepen the expander into chop.
         const float dynScale = jmin(1.0f, amt / 0.40f);
-        const float wetFloorTarget = md == 1 ? 0.05f : md == 2 ? 0.09f : 0.02f; // v20: Lead floor 0.04 -> 0.02, Double/Adlib scaled alike
+        const float wetFloorBase = md == 1 ? 0.035f : md == 2 ? 0.065f : 0.012f; // v21: Lead wet floor 0.02 -> 0.012 at Gap Cleanup 50
+        const float wetFloorTarget = std::pow(wetFloorBase, gapAmt); // v21 Gap Cleanup: 0 -> floor^0.7 (looser), 100 -> floor^1.3 (tighter), log-domain so it never hits 0/chops
         const float wetFloor = 1.0f - (1.0f - wetFloorTarget) * dynScale; // Amount 0: gate fully open
-        const float holdTarget = 1.0f - (1.0f - 0.16f) * dynScale;        // v20: hold level 0.30 -> 0.16 (tails sink sooner after phrases)
-        const int holdSamples = int(sr * 0.035 * dynScale); // v20: hold 60 -> 35 ms
+        const float holdTarget = 1.0f - (1.0f - jlimit(0.04f, 0.30f, 0.28f - 0.0036f * smGap)) * dynScale; // v21: hold level 0.10 at cleanup 50 (0.28 at 0, 0.04 clamp at 100)
+        const int holdSamples = int(sr * (0.042f - 0.00028f * smGap) * dynScale); // v21: hold 28 ms at cleanup 50 (42 at 0, 14 at 100)
         const float duckAtk = 1.0f - std::exp(-1.0f / float(sr * 0.01));
-        const float duckRel = 1.0f - std::exp(-1.0f / float(sr * 0.45)); // v20: duck holds 450 ms into gaps (was 300) so wet does not bloom open between phrases
+        const float duckRel = 1.0f - std::exp(-1.0f / float(sr * (0.40f + 0.0024f * smGap))); // v21: duck release 520 ms at cleanup 50 (400 at 0, 640 at 100) so wet does not bloom between phrases
         for (int i = 0; i < n; ++i)
         {
             float e[2] {}, wet[2] {}, x[2] {}, level = 0;
@@ -1877,7 +2016,7 @@ public:
                 level = jmax(level, std::abs(x[c]));
             }
             duckEnv += (level > duckEnv ? duckAtk : duckRel) * (level - duckEnv);
-            const float duck = jmax(0.55f, 1.0f / (1.0f + 2.4f * duckEnv)); // v20: delay duck floor 0.60->0.55 (loud width now carried by doubler, loud side/mid -18.6 v19); gap gate still owns tails
+            const float duck = jmax(jlimit(0.35f, 0.70f, 0.65f - 0.003f * smGap), 1.0f / (1.0f + 2.4f * duckEnv)); // v21: delay duck floor 0.50 at cleanup 50 (0.65 at 0, 0.35 at 100)
             {   // v16 detector + wet-return gate (see coeffs above)
                 float dp = 0;
                 for (int c = 0; c < chans; ++c)
@@ -1889,7 +2028,7 @@ public:
                 loudRefPow += (envPow > loudRefPow ? refUpK : refDnK) * (envPow - loudRefPow);
                 const float relDb = loudRefPow > 1.0e-9f ? 10.0f * std::log10(jmax(1.0e-9f, envPow) / loudRefPow) : 0.0f;
                 if (relDb > -12.0f) gapHold = holdSamples; else if (gapHold > 0) --gapHold; // v18: 60 ms hold (sim: tails sink sooner; expander smoothing guards endings)
-                const float gateT = jlimit(0.0f, 1.0f, (relDb + 21.0f) / 13.0f); // v20: wet opens nearer phrase level
+                const float gateT = jlimit(0.0f, 1.0f, (relDb + 20.0f) / 12.0f); // v21: wet opens even nearer phrase level (gap shoulder stays near floor longer)
                 float wetTarget = wetFloor + (1.0f - wetFloor) * gateT * gateT * gateT; // v17 cubic: stays near floor through the whole gap shoulder, opens only near phrase level
                 if (gapHold > 0) wetTarget = jmax(wetTarget, holdTarget);
                 wetGateGain += (wetTarget > wetGateGain ? gateOpenK : gateCloseK) * (wetTarget - wetGateGain);
@@ -1914,16 +2053,16 @@ public:
         // ~30 ms, band-limited 250 Hz-7 kHz and ducked under the vocal, so the
         // tail is audible space behind the voice, not mud on top of it.
         Reverb::Parameters rp;
-        rp.roomSize = jlimit(0.30f, 0.70f, 0.30f + 0.38f * spaceEst.load()); // v20: wider fitted decay on unclamped space scale
+        rp.roomSize = jlimit(0.30f, 0.72f, 0.28f + 0.38f * spaceEst.load()); // v21: fitted decay on unclamped space (0.54->0.49, 0.77->0.57, 1.23->0.72 cap)
         rp.damping = jlimit(0.42f, 0.75f, 0.70f - 0.045f * brightGap.load()); // v20: tail brightness fitted wider from brightness gap
         rp.dryLevel = 0.0f; rp.width = 1.0f; rp.wetLevel = 1.0f; // wet-only; gain applied on the parallel add
         verb.setParameters(rp);
-        const float verbCap = md == 1 ? 0.034f : md == 2 ? 0.153f : 0.050f + 0.055f * spaceEst.load(); // v20: Lead wet fitted wider by space (0.70->0.089, 1.0->0.105), gate holds gaps
-        const float verbGain = jmin(verbCap, smReverb * fxAmt * 1.15f * space);
+        const float verbCap = (md == 1 ? 0.034f : md == 2 ? 0.153f : 0.040f + 0.052f * spaceEst.load()) * echoTrimF; // v21: Lead wet fitted by space (0.54->0.068, 0.77->0.080, 1.23->0.104), Echo Trim scales cap+amount
+        const float verbGain = jmin(verbCap, smReverb * fxAmt * 1.15f * space * echoTrimF); // v21 Echo/Space Trim
         const float verbHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 250.0f / float(sr)); // Claude wet HP 250 (wet caps/gate contain tail mud)
         const float verbLpHz = jlimit(4000.0f, 8000.0f, 8000.0f - 4000.0f * rp.damping); // v19 fitted tail brightness
         const float verbLpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * verbLpHz / float(sr));
-        const int vLen = verbDelay.getNumSamples(), preDelay = jlimit(1, vLen - 1, int(sr * (0.008f + 0.045f * spaceEst.load()))); // v20 fitted predelay 8-53 ms on unclamped space scale
+        const int vLen = verbDelay.getNumSamples(), preDelay = jlimit(1, vLen - 1, int(sr * (0.006f + 0.042f * spaceEst.load()))); // v21 fitted predelay on unclamped space (0.54->29 ms, 1.23->58 ms, ring-capped)
         for (int base = 0; base < n; base += verbBuf.getNumSamples())
         {
             const int chunk = jmin(verbBuf.getNumSamples(), n - base);
@@ -1948,7 +2087,7 @@ public:
             else verb.processMono(verbBuf.getWritePointer(0), chunk);
             // Duck uses the envelope at chunk end (blocks are short); wet add is
             // parallel, dry untouched.
-            const float vDuck = jmax(0.35f, 1.0f / (1.0f + 2.1f * verbEnv)); // v20: reverb duck floor 0.40->0.35
+            const float vDuck = jmax(jlimit(0.18f, 0.55f, 0.45f - 0.003f * smGap), 1.0f / (1.0f + 2.1f * verbEnv)); // v21: reverb duck floor 0.30 at cleanup 50 (0.45 at 0, 0.18 clamp at 100)
             for (int i = 0; i < chunk; ++i)
             {
                 float wetMonoSample = 0;
@@ -2021,8 +2160,8 @@ public:
         // de-esser that runs AFTER drive and Air, which previously re-brightened
         // sibilance the first de-esser had already controlled (analysis s.5).
         const float guardAmt = jlimit(0.0f, 1.0f, 0.30f + 0.70f * jmax(smDeess, deessFloor));
-        const float guardThr = 0.17f - 0.08f * jlimit(0.0f, 1.0f, airEff); // Claude envelope detector, recalibrated as sibThr (guard ratio loud median 0.089, sibilant median 0.141; Claude 0.26 base barely braked the v20 presence/air lift in sim)
-        const float brakeThr = 0.36f - 0.10f * jlimit(0.0f, 1.0f, airEff); // Claude merge: presence brake keeps its old threshold (old guardThr-0.1) on the x2.6 brake tap
+        const float guardThr = 0.16f - 0.08f * jlimit(0.0f, 1.0f, airEff) - 0.0006f * smBright; // v21: guard a touch earlier; Brightness trim moves it with the lift // Claude envelope detector, recalibrated as sibThr (guard ratio loud median 0.089, sibilant median 0.141; Claude 0.26 base barely braked the v20 presence/air lift in sim)
+        const float brakeThr = 0.33f - 0.10f * jlimit(0.0f, 1.0f, airEff) - 0.0008f * smBright; // v21: presence brake engages sooner (v20 overshot); Brightness up relaxes // Claude merge: presence brake keeps its old threshold (old guardThr-0.1) on the x2.6 brake tap
         const float guardAtk = 1.0f - std::exp(-1.0f / float(sr * 0.00075)), guardRel = 1.0f - std::exp(-1.0f / float(sr * 0.0075)); // v13: rate-correct, same taus at 44.1 kHz
         // v19 loud-gated copy tone + micro-doubler coefficients. Sim on the
         // v16 Nettspend-fitted stem (v19-sim2.py): presence bell equiv
@@ -2037,10 +2176,10 @@ public:
         const float dblHpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 800.0f / float(sr));
         const float dblLpCoef = 1.0f - std::exp(-MathConstants<float>::twoPi * 6000.0f / float(sr));
         const float copyScale = fitReady ? jlimit(0.0f, 1.25f, amt / 0.40f) : 0.0f; // Amount 0 = no copy layer; full at the 0.40 operating point
-        const float brightScale = jlimit(0.30f, 1.30f, 0.30f + brightGap.load() / 7.5f); // v20: old scale saturated at gap>=6.5 (both refs, Air knob at cap in v19 UI); wider slope/ceiling so brighter refs lift more, darker refs unchanged-ish
+        const float brightScale = (0.30f + 0.75f * (1.0f - std::exp(-jmax(0.0f, brightGap.load()) / 6.0f))) * brightTrim; // v21: soft scale, no hard cap (gap 6.5->0.80, 9.5->0.90, 12->0.95 vs v20 1.17/1.30/1.30) x Brightness trim; brighter refs still lift more, differences pass through
         const float dblBase = md == 1 ? 0.12f : md == 2 ? 0.38f : 0.30f;
-        const float dblMix = jmin(dblBase * 1.4f, dblBase // v19 hardening: cap = base x max Width scale; Amount>0.40 copyScale must not stack past the simmed mix (mono comb)
-                             * jlimit(0.5f, 1.4f, smWidth / 0.16f) * (0.85f + 0.30f * spaceEst.load()) * copyScale); // v20: fitted Width + space drive doubler amount (spacious refs double wider)
+        const float dblMix = jmin(dblBase * 1.4f * widthTrimF, dblBase // v19 hardening cap, v21 scaled by Width Trim (user-chosen width may pass the simmed mix; mono-safe side-only construction unchanged)
+                             * jlimit(0.5f, 1.4f, smWidth / 0.16f) * (0.80f + 0.32f * spaceEst.load()) * copyScale * widthTrimF); // v21: fitted Width + unclamped space + Width Trim drive doubler amount
         double o2 = 0;
         float outPk = 0;
         const float bypassK = 1.0f - std::exp(-1.0f / float(sr * 0.01)); // ~10 ms at any rate
@@ -2084,7 +2223,7 @@ public:
             {
                 const float modeDyn = md == 1 ? 0.7f : md == 2 ? 0.55f : 1.0f;
                 const float riderDb = 2.3f * 0.64f * dynScale * jlimit(0.0f, 1.0f, (relDb + 9.0f) / 7.0f); // v20: loud rider +0.45 dB at Amount>=0.40, paid for by static auto-level -0.45 dB (p95 held in sim, gaps sink)
-                const float expDb = jmax(-11.0f * modeDyn * dynScale, -19.5f * 0.64f * dynScale * modeDyn * gapSmooth); // v20: eff. coeff 8->12.5, cap -11 Lead / -7.7 Double / -6.1 Adlib at Amount>=0.40 (sim p10 -23.0->-24.9, spread 16.8->18.6; knee -8..-18 and 130 ms close smoothing unchanged vs pumping)
+                const float expDb = jmax(-13.0f * modeDyn * dynScale * gapAmt, -22.0f * 0.64f * dynScale * modeDyn * gapAmt * gapSmooth); // v21: eff. coeff 12.5->14.1, cap -13 Lead at cleanup 50 (x0.7 at 0, x1.3 at 100); knee -8..-18, 130 ms close smoothing and lookahead unchanged so endings fade
                 const float targetGain = Decibels::decibelsToGain(riderDb + expDb);
                 const float rk = 1.0f - std::exp(-1.0f / float(sr * (targetGain > riderGain ? 0.04 : 0.13))); // v18: slower close smoothing guards quiet endings
                 riderGain += rk * (targetGain - riderGain);
@@ -2163,16 +2302,16 @@ public:
                 shLp2[c] += shLpCoef * (shLp[c] - shLp2[c]);
                 brakeHf += 2.6f * std::abs(presLp2[c]); brakeBroad += std::abs(v); // pre-lift taps; 2.6x restores the 1-pole brake ratio range (2-pole band RMS -18.6 vs -11.3 dB)
                 const float modeDyn2 = md == 1 ? 0.7f : md == 2 ? 0.55f : 1.0f;
-                v += toneGate * copyScale * brightScale * (0.72f * presBrake * presLp2[c] - 0.34f * shLp2[c])
-                   - 0.55f * gapT * dynScale * modeDyn2 * copyScale * presLp2[c] + dblOut[c]; // v20 gap presence duck
+                v += toneGate * copyScale * brightScale * (0.48f * presBrake * presLp2[c] - 0.30f * shLp2[c])
+                   - 0.70f * gapAmt * gapT * dynScale * modeDyn2 * copyScale * presLp2[c] + dblOut[c]; // v21: presence lift coeff 0.72->0.48 (with soft brightScale ~0.46x v20 increment, midway v19<->v20); gap presence duck deeper x Gap Cleanup
                 airLow[c] += airCoef * (v - airLow[c]);
                 airBand[c] += airLpCoef * ((v - airLow[c]) - airBand[c]);
                 airBand2[c] += airLp2Coef * (airBand[c] - airBand2[c]); // v16 2-pole air band
                 // v18: sim put v17 air/fizz borderline HIGH (air 2.5-3.3 vs
                 // 2.2-3.0, fizz up to 0.80 vs <=0.7), so knob gain 2.4 ->
                 // 2.1x and tails get 5% (was 15%); loud phrases keep the lift.
-                const float airFactor = 0.05f + 0.95f * jlimit(0.0f, 1.0f, (relDb + 11.0f) / 8.0f); // v20: air opens nearer phrase level (quiet frames were getting 43% air add at rel -10)
-                w[c] = (v + airG * (2.1f + 0.9f * toneGate * copyScale * brightScale) * airFactor * airBand2[c]) * autoGain * out * riderGain; // v20: loud air mult fitted by brightScale (gap 6.5 -> 3.15x, was flat 2.4x; de-ess floor + post-Air guard + brake are the harshness brakes)
+                const float airFactor = 0.03f + 0.97f * jlimit(0.0f, 1.0f, (relDb + 10.0f) / 7.0f); // v21: air opens nearer phrase level still, gap floor 5%->3%
+                w[c] = (v + airG * (1.55f + 0.55f * toneGate * copyScale * brightScale) * airFactor * airBand2[c]) * autoGain * out * riderGain; // v21: loud air mult down (with smaller fitted Air knob ~0.42x v20 air increment, midway); brightScale carries Brightness trim
                 postLow[c] += postCoef * (w[c] - postLow[c]);
                 guardHf = jmax(guardHf, std::abs(w[c] - postLow[c])); guardBroad = jmax(guardBroad, std::abs(w[c]));
             }
@@ -2190,9 +2329,9 @@ public:
             // tails darken and sink without the expander having to chop
             // word bodies to get p10 down. v18: Amount-proportional via
             // dynScale (same 0.256 depth at Amount 0.40 as v17, 0 at 0).
-            const float guardCut = jlimit(0.0f, 0.75f,
+            const float guardCut = jlimit(0.0f, 0.80f, // v21: cap up so Gap Cleanup 100 can actually reach deeper tail cut
                 jlimit(0.0f, 0.60f, jlimit(0.0f, 0.7f, (sibPost - guardThr) * 6.0f) * guardAmt)
-                + 0.58f * 0.64f * dynScale * gapSmooth); // v20: gap HF tail cut 0.256 -> 0.371 effective
+                + 0.68f * 0.64f * dynScale * gapAmt * gapSmooth); // v21: gap HF tail cut 0.435 effective at cleanup 50 (x Gap Cleanup)
             for (int c = 0; c < chans; ++c)
             {
                 w[c] -= guardCut * (w[c] - postLow[c]); // post-Air HF guard, wet path only
@@ -2236,13 +2375,25 @@ public:
         const SpinLock::ScopedTryLockType tl(playLock);
         if (tl.isLocked() && playing)
         {
+            // v21 A/B compare: preview replaces the output while playing;
+            // stopping returns to his fitted vocal (sequential A/B).
+            // Level-matched: reference loud-phrase RMS scaled to his fitted
+            // output RMS (outE, still updating from his input above), or to
+            // -12 dBFS loud RMS before he has sung. Approximate match.
+            const int hear = jlimit(0, 2, refHear.load());
+            const AudioBuffer<float>& srcBuf = hear == 1 && iso.getNumSamples() > 0 ? iso
+                                             : hear == 2 && isoDry.getNumSamples() > 0 ? isoDry : song;
+            const float refRms = refLoudRms[hear].load();
+            const float hisRms = outE > 0 ? float(std::sqrt(outE)) : 0.25f;
+            const float targetGain = refRms > 1.0e-4f ? jlimit(0.05f, 4.0f, hisRms / refRms) : 0.7f;
             const double step = songRate / sr;
+            const float gK = 1.0f - std::exp(-1.0f / float(sr * 0.05));
             for (int i = 0; i < n; ++i)
             {
                 int a = int(playPos);
-                if (a >= song.getNumSamples()) { playing = false; break; }
-                const auto& src = isolated && iso.getNumSamples() > a ? iso : song;
-                for (int c = 0; c < chans; ++c) buf.setSample(c, i, jlimit(-0.89f, 0.89f, src.getSample(jmin(c, src.getNumChannels() - 1), a) * 0.7f)); // v15: preview cannot clip host
+                if (a >= song.getNumSamples() || a >= srcBuf.getNumSamples()) { playing = false; break; }
+                previewGainSm += gK * (targetGain - previewGainSm);
+                for (int c = 0; c < chans; ++c) buf.setSample(c, i, jlimit(-0.89f, 0.89f, srcBuf.getSample(jmin(c, srcBuf.getNumChannels() - 1), a) * previewGainSm)); // preview cannot clip host
                 playPos += step;
             }
         }
@@ -2262,7 +2413,8 @@ public:
             AudioFormatManager formats;
             formats.registerBasicFormats();
             std::unique_ptr<AudioFormatReader> r(formats.createReaderFor(file));
-            Profile p; AudioBuffer<float> b, v; KeyGuess k; float delaySec = 0.25f, delayConfFit = 0.0f, delayFbFit = 0.0f, tempoBeatMs = 0.0f, tempoPeak = 0.0f; int delaySrcFit = 0; bool tempoOk = false;
+            Profile p; AudioBuffer<float> b, v, vd; KeyGuess k; float loudRms[3] { 0, 0, 0 }; // v21 compare buffers/levels
+            float delaySec = 0.25f, delayConfFit = 0.0f, delayFbFit = 0.0f, tempoBeatMs = 0.0f, tempoPeak = 0.0f; int delaySrcFit = 0; bool tempoOk = false;
             float satFit = 0, centFit = 0, sibFit = 0, clipFit = 0;
             float appliedStart = 0, appliedEnd = 0, durSec = 0; bool regionActive = false;
             if (r != nullptr && r->sampleRate >= 8000 && r->sampleRate <= 192000
@@ -2324,6 +2476,16 @@ public:
                   clipFit = totN > 0 ? float(double(clipN) / double(totN)) : 0.0f; }
                 k = findKey(b, r->sampleRate, vocalAnalysis);
                 v.setSize(1, len); v.copyFrom(0, 0, vocal.data(), len);
+                { // v21 compare: dry-ish reference + loud RMS per hear mode (pool thread)
+                    auto dry = deprocessRef(vocal, r->sampleRate);
+                    vd.setSize(1, len); vd.copyFrom(0, 0, dry.data(), len);
+                    std::vector<float> mid((size_t) len);
+                    for (int i = 0; i < len; ++i)
+                        mid[(size_t) i] = b.getNumChannels() > 1 ? 0.5f * (b.getSample(0, i) + b.getSample(1, i)) : b.getSample(0, i);
+                    loudRms[0] = loudRmsOf(mid.data(), len, r->sampleRate);
+                    loudRms[1] = loudRmsOf(vocal.data(), len, r->sampleRate);
+                    loudRms[2] = loudRmsOf(dry.data(), len, r->sampleRate);
+                }
             }
             {
                 const ScopedLock sl(lock);
@@ -2341,7 +2503,7 @@ public:
                 else error = regionActive ? "Region too quiet or short - previous fit kept"
                                            : "Couldn't read enough vocal from that file";
             }
-            if (p.valid) { const SpinLock::ScopedLockType s(playLock); std::swap(song, b); std::swap(iso, v); songRate = r->sampleRate; playPos = 0; }
+            if (p.valid) { const SpinLock::ScopedLockType s(playLock); std::swap(song, b); std::swap(iso, v); std::swap(isoDry, vd); for (int i = 0; i < 3; ++i) refLoudRms[i] = loudRms[i]; songRate = r->sampleRate; playPos = 0; previewGainSm = 0.7f; } // v21 compare buffers swap with the fit
             busy = 0;
         });
     }
@@ -2401,6 +2563,38 @@ public:
           if (voice.valid) { mine = voice; mineSat = vSat; mineCent = vCent; mineSib = vSib; dirty = true; } } // your latest voice wins, estimates included (v19 hardening)
         rebuild(); // v18: EQ/comp must match the restored voice immediately, not at next timer tick
     }
+    // v21 Undo fit knobs: snapshot of parameter values taken before a fresh
+    // fit or Reset overwrites them. Restores knobs/trims/panel only -- the
+    // fitted profile/estimates stay (label says knobs, not whole fit), and
+    // beat key/scale are excluded so undo can never move his manual key.
+    // Message thread only (timer/editor/reset), no audio-thread access.
+    void snapshotParams(bool fromReset = false)
+    {
+        auto& ps = getParameters();
+        for (int i = 0; i < jmin(29, ps.size()); ++i) undoParams[i] = ps[i]->getValue();
+        undoRestoreLevel = fromReset; // Claude v21 review: a fresh fit preserves Amount/Vocal Volume, so undoing it must not roll them back; Reset changes them, so undoing Reset restores them
+        undoValid = true;
+    }
+    bool hasUndo() const { return undoValid; }
+    void undoFitKnobs()
+    {
+        if (! undoValid) return;
+        auto& ps = getParameters();
+        for (int i = 0; i < jmin(29, ps.size()); ++i)
+        {
+            if (i == 8 || i == 9) continue; // beat key/scale: manual, never restored over
+            if (i == 7 || i == 13) continue; // bypass + instance mode: his live A/B state, undo never touches it (Claude v21 review)
+            if (! undoRestoreLevel && (i == 0 || i == 5)) continue; // Amount/Vocal Volume: only restored when undoing Reset
+            ps[i]->setValueNotifyingHost(jlimit(0.0f, 1.0f, undoParams[i]));
+        }
+        dirty = true; // EQ/comp rebuild on next timer tick
+    }
+    void exportPreset(const File& f) // v21: same state blob as Save, to a chosen file
+    {
+        MemoryBlock m;
+        getStateInformation(m);
+        f.replaceWithData(m.getData(), m.getSize());
+    }
     float suggestedStrength() const
     {
         // Analysis s.6: 0.55+0.45*hardness left 22% of every error uncorrected at
@@ -2434,7 +2628,7 @@ public:
     // Harshness budget (analysis s.2/s.8): v9 still measured 3-7 kHz hot and
     // 7-16 kHz hot vs the vocal estimate, so Air is a small remainder only:
     // cap 0.25, gentler formula. The post-Air HF guard is the other half.
-    float fitAirLocked() const { const float g = brightnessGapLocked(); return g <= 0.0f ? 0.0f : jlimit(0.0f, 0.68f, 0.075f * g); } // v20: cap 0.52->0.68 (both refs sat at 0.52 in v19 UI); loud-gated air + fitted de-ess + brake are the guard
+    float fitAirLocked() const { const float g = brightnessGapLocked(); return g <= 0.0f ? 0.0f : jlimit(0.0f, 0.55f, 0.048f * g); } // v21: slope/cap down (both refs sat at the 0.68 cap in v20 UI and air overshot); gap differences now pass through below the cap
     // One coherent set of fit defaults, used by BOTH a fresh fit and Reset to fit so they
     // can never diverge again (v7 reset Air to 0 / De-ess 0.5 regardless of the song).
     // Estimates are capped for on-top use over the intact usual chain, but in
@@ -2449,14 +2643,15 @@ public:
         // (Auto Key On, Mix 50, Formant...) must not contaminate a new fit and
         // then autosave into it. Mode (Lead/Double/Adlib instance role) and
         // beat key are deliberately preserved.
-        if (freshFit) tuneMode->setValueNotifyingHost(tuneMode->convertTo0to1(1.0f)); // Pro 11 default
-        else { set(amount, 0.40f); set(gainDb, 1.5f); }
+        if (freshFit) tuneMode->setValueNotifyingHost(tuneMode->convertTo0to1(1.0f)); // Pro 11 default; v21 trims preserved (user taste, like Amount/Vocal Volume)
+        else { set(amount, 0.40f); set(gainDb, 1.5f);
+               set(brightness, 0.0f); set(gapCleanup, 50.0f); set(widthTrim, 0.0f); set(echoTrim, 0.0f); set(punch, 0.0f); } // Reset to fit = neutral trims
         { // v19 fitted formant (audit miss 5): spectral-envelope centroid ratio,
           // clamped 85-115, neutral when either estimate is missing. Built-in
           // grain scale uses it; Pro 11 panel shows it as a suggestion only.
             float formFit = 100.0f;
             if (refCent.load() > 100.0f && mineCent.load() > 100.0f)
-                formFit = jlimit(80.0f, 120.0f, 100.0f * std::pow(refCent.load() / mineCent.load(), 0.65f)); // v20: wider formant range/slope so references diverge
+                formFit = jlimit(78.0f, 122.0f, 100.0f * std::pow(refCent.load() / mineCent.load(), 0.80f)); // v21: wider formant slope/range so centroid differences diverge more
             set(formant, formFit);
         }
         set(flexTune, 0.0f); set(humanize, 0.0f); set(vibrato, 0.0f);
@@ -2470,7 +2665,7 @@ public:
         // Brighter fit = more sibilance risk = more de-ess (v9 did the opposite).
         // Floor stays real so fitted Air can never run unguarded.
         { const float sibDelta = (refSib.load() > 0.0f && mineSib.load() > 0.0f) ? refSib.load() - mineSib.load() : 0.0f; // missing estimate = neutral, not a delta vs 0
-          set(deess, jlimit(0.50f, 0.80f, 0.54f - 2.0f * sibDelta + 0.35f * airFit)); } // v20: de-ess cap 0.72->0.80, steeper sibilance slope (both refs sat at 0.72); floor 0.50 kept -- presence/drive sit below the >6.5k guard, so this + pre-drive de-ess are the only brakes there
+          set(deess, jlimit(0.45f, 0.80f, 0.50f - 3.5f * sibDelta + 0.45f * airFit)); } // v21: steeper sibilance slope + air term carries brightGap divergence (both refs read 0.78 in v20); floor 0.45, cap 0.80
         set(strength, suggestedStrength());
         set(retuneSpeed, float(suggestedRetune())); // panel + Built-in retune follow the reference hardness
         // Delay amount follows echo evidence (delayConf) and space, in an
@@ -2478,11 +2673,11 @@ public:
         // v13: delay amount follows echo EVIDENCE. The old 0.08 floor invented
         // audible delay on references with no echo at all; with no evidence it
         // now fits near-dry, with strong evidence up to the same 0.22 cap.
-        set(delayAmt, jlimit(0.01f, 0.14f, 0.01f + 0.055f * spaceEst.load() + 0.08f * delayConf.load())); // v20: wider space slope on unclamped scale (space 0.70 -> 0.049, 1.0 -> 0.065 at conf 0)
-        set(width, jlimit(0.07f, 0.28f, 0.07f + 0.30f * widthEst.load())); // v20: wider fitted Width (v19 Nett 0.12 / Func 0.13 from widthEst 0.17/0.25 -> 0.12/0.145); refit/Reset to land
+        set(delayAmt, jlimit(0.01f, 0.16f, 0.005f + 0.045f * spaceEst.load() + 0.14f * delayConf.load())); // v21: echo-confidence slope up (measured conf 0.31 vs 0.16 alone separates Delay by ~0.021), space on unclamped scale
+        set(width, jlimit(0.06f, 0.32f, 0.06f + 0.36f * widthEst.load())); // v21: wider fitted Width slope so widthEst differences separate more; refit/Reset to land
         if (ref.valid)
         {
-            set(reverbAmt, jlimit(0.04f, 0.17f, 0.04f + 0.13f * ref.space)); // v20: wider space slope (both refs sat at the 0.15 cap; space 0.70 -> 0.131, 1.0 -> 0.17); parallel send, dry stays 1.0
+            set(reverbAmt, jlimit(0.03f, 0.17f, 0.03f + 0.115f * ref.space)); // v21: space 0.54->0.092, 0.77->0.119, 1.23->0.171 cap; both refs sat at the cap in v20, extended space window separates them; parallel send, dry stays 1.0
             // Crest is a weak distortion proxy (a loud mastered beat leaks in and
             // lowers it), so the drive estimate is bounded tighter than v8.
             { // v19 drive estimate (audit miss 4): saturation flatness delta vs his
@@ -2511,6 +2706,7 @@ public:
     void resetToFit()
     {
         const ScopedLock sl(lock);
+        snapshotParams(true); // v21: Undo fit knobs can revert this Reset
         // Reset restores reference Amount 0.40 / Vocal Volume +1.5 (the
         // acceptance operating point); a fresh fit preserves both instead.
         applyFitDefaultsLocked(false); // never touches beat key or tuning mode
@@ -2527,7 +2723,7 @@ public:
     {
         const ScopedLock sl(lock);
         MemoryOutputStream o(m, false);
-        o.writeInt(0x56460011); // v11: v10 layout + appended autotune-panel params; v2-v10 still load
+        o.writeInt(0x56460012); // v21: 29 params (24 + 5 appended trims); v20 (0x56460011) and older still load below
         for (auto* p : getParameters()) o.writeFloat(p->getValue());
         o.write(&ref, sizeof(Profile)); o.write(&mine, sizeof(Profile));
         o.writeString(songName);
@@ -2540,7 +2736,7 @@ public:
     {
         MemoryInputStream in(data, (size_t) size, false);
         const int magic = size >= 4 ? in.readInt() : 0;
-        const int count_ = magic == 0x56460011 ? 24 : (magic >= 0x56460004 && magic <= 0x56460010) ? 15 : magic == 0x56460003 ? 14 : magic == 0x56460002 ? 10 : 0;
+        const int count_ = magic == 0x56460012 ? 29 : magic == 0x56460011 ? 24 : (magic >= 0x56460004 && magic <= 0x56460010) ? 15 : magic == 0x56460003 ? 14 : magic == 0x56460002 ? 10 : 0; // v21 appended trims reset to neutral defaults on old states (loop below)
         if (count_ == 0 || size < int(4 + count_ * 4 + 2 * sizeof(Profile)) || size > 1024 * 1024) return;
         for (int i = 0; i < count_; ++i)
         {
@@ -2566,7 +2762,7 @@ public:
         songName = in.readString();
         if (magic >= 0x56460003) { fitKey = jlimit(-1, 23, in.readInt()); conf = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.0f); cents = finiteClamp(in.readFloat(), -10.0f, 10.0f, 0.0f); } // v13: clamp at load, matching the applied +-10c limit
         else fitKey = -1;
-        if (magic >= 0x56460004 && in.getNumBytesRemaining() >= 12) { hardness = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.5f); widthEst = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.2f); spaceEst = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.5f); }
+        if (magic >= 0x56460004 && in.getNumBytesRemaining() >= 12) { hardness = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.5f); widthEst = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.2f); spaceEst = finiteClamp(in.readFloat(), 0.0f, 1.25f, 0.5f); } // v21 unclamped space
         if (magic >= 0x56460006 && in.getNumBytesRemaining() >= 4) delayEst = finiteClamp(in.readFloat(), 0.09f, 0.45f, 0.25f); // Claude: load clamp must not lengthen a saved measured 90-115 ms echo back to 120 ms
         fitKeyPublic = fitKey; fitKeyAtomic = fitKey;
         if (magic >= 0x56460007 && in.getNumBytesRemaining() >= 5) { fitKey2 = jlimit(-1, 23, in.readInt()); halvesAgree = in.readBool(); }
@@ -2580,7 +2776,7 @@ public:
         // falls back to the space-only term until the song is refitted.
         if (magic >= 0x56460010 && in.getNumBytesRemaining() >= 4) delayConf = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.0f);
         else delayConf = 0.0f;
-        const bool haveV19Estimates = magic == 0x56460011 && in.getNumBytesRemaining() >= 28;
+        const bool haveV19Estimates = magic >= 0x56460011 && in.getNumBytesRemaining() >= 28; // v21 magic included
         if (haveV19Estimates) // v19 trailing estimates
         { refSat = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.0f);
           const float ms = finiteClamp(in.readFloat(), 0.0f, 1.0f, 0.0f);
@@ -2617,7 +2813,7 @@ public:
         suggest = false; dirty = true; error = {};
         // v18 P0: a loaded state must not keep previewing the previous song
         // under the loaded song's name.
-        { const SpinLock::ScopedLockType pl(playLock); playing = false; song.setSize(0, 0); iso.setSize(0, 0); wave.clear(); }
+        { const SpinLock::ScopedLockType pl(playLock); playing = false; song.setSize(0, 0); iso.setSize(0, 0); isoDry.setSize(0, 0); wave.clear(); } // v21: dry-ish buffer clears with the preview
         }
         rebuild(); // v18 P0: synchronous -- first block after load must not run the previous fit's EQ/comp
     }
@@ -2872,6 +3068,7 @@ private:
             newKey = -1; // a fit never writes the beat key; see useSongKey()
             if (ref.valid)
             {
+                snapshotParams(); // v21: Undo fit knobs can revert this fit's knob changes
                 applyFitDefaultsLocked(true); // fresh fit: preserve Amount/Vocal Volume, set Pro 11 (v18 P0)
                 fresh = mine.valid;
             }
@@ -2910,8 +3107,8 @@ private:
             // Presence cap 2.5 dB / air cap 3 dB pre-Amount (analysis s.9.2):
             // v9 measured 3-7 kHz ~2.6 dB hot and 7-16 kHz ~2.1 dB hot vs the
             // vocal estimate even under the old 4.5/5 dB caps.
-            if (pn > 0 && mn > 0) presCap = jlimit(0.2f, 1.6f, float(pres / pn - mid / mn) + 0.3f); // v20: ceiling 1.2 -> 1.6 dB pre-Amount (1.01 dB at Amount 0.40), loud gate + brake guard it; static lift also reaches gaps, so the dynamic layer remains the main lever
-            if (an > 0 && mn > 0) airCap = jlimit(0.5f, 6.5f, float(airB / an - mid / mn) + 2.6f); // v20: air cap ceiling 5.5 -> 6.5 pre-Amount for brighter refs
+            if (pn > 0 && mn > 0) presCap = jlimit(0.2f, 1.15f, float(pres / pn - mid / mn) + 0.15f); // v21: static presence ceiling back down (v20 loud presence overshot); dynamic layer remains the main lever
+            if (an > 0 && mn > 0) airCap = jlimit(0.5f, 4.2f, float(airB / an - mid / mn) + 1.6f); // v21: static air ceiling back down (v20 air overshot), still gap-fitted
         }
         // Caps are the guardrail invariants (pre-Amount dB). Mud upper bounds
         // are NEGATIVE on purpose: the old code subtracted a mud bias and then
@@ -2921,9 +3118,9 @@ private:
         // inversion (analysis s.2/s.4). Now: mud is always cut a little, body
         // is protected, clarity may lift, presence/air have NO floors.
         const float bgFit = ready ? brightGap.load() : 0.0f; // v20: EQ caps fitted by brightness gap (fixed caps made both fits cap-bound identical)
-        const float mudCap = jlimit(-6.0f, -4.6f, -5.2f - 0.12f * (bgFit - 6.5f));
-        const float shCap = jlimit(-4.0f, -2.6f, -3.2f - 0.12f * (bgFit - 6.5f));
-        const float clarCap = jlimit(1.6f, 2.9f, 2.2f + 0.12f * (bgFit - 6.5f));
+        const float mudCap = jlimit(-6.2f, -4.4f, -5.2f - 0.18f * (bgFit - 6.5f)); // v21: EQ caps fitted steeper by brightness gap (divergence)
+        const float shCap = jlimit(-4.2f, -2.4f, -3.2f - 0.18f * (bgFit - 6.5f));
+        const float clarCap = jlimit(1.4f, 3.1f, 2.2f + 0.18f * (bgFit - 6.5f));
         auto clampGainDb = [presCap, airCap, mudCap, shCap, clarCap](float hz, float g)
         {
             // v13 mud regression trim: upper bounds 0.5 dB deeper (pre-Amount,
@@ -3011,10 +3208,10 @@ private:
                 // backs off (shoulder passes at 22.8, body must stay);
                 // small 2 kHz clarity trim; air shelf up but tapering out
                 // by 12.5 kHz so it cannot refill fizz.
-                gdb -= eqAmt * (jlimit(2.8f, 4.4f, 2.8f + 0.12f * bgFit) * bump(hz, 195.0f, 0.8f) + jlimit(1.2f, 2.2f, 1.2f + 0.08f * bgFit) * bump(hz, 320.0f, 0.9f)); // v20 mud/shoulder biases fitted by brightness gap
-                gdb -= eqAmt * (0.3f * bump(hz, 2000.0f, 0.9f) + jlimit(0.65f, 1.75f, 1.75f - 0.13f * bgFit) * bump(hz, 4200.0f, 0.75f)); // v20: 4.2k static cut fitted (brighter ref = less cut; was flat 1.3 fighting the presence lift)
+                gdb -= eqAmt * (jlimit(2.6f, 4.6f, 2.6f + 0.16f * bgFit) * bump(hz, 195.0f, 0.8f) + jlimit(1.1f, 2.4f, 1.1f + 0.11f * bgFit) * bump(hz, 320.0f, 0.9f)); // v21 mud/shoulder biases fitted steeper by brightness gap
+                gdb -= eqAmt * (0.3f * bump(hz, 2000.0f, 0.9f) + jlimit(0.85f, 1.9f, 1.9f - 0.11f * bgFit) * bump(hz, 4200.0f, 0.75f)); // v21: 4.2k static cut partly restored (v20 presence overshot), still fitted by brightness gap
                 if (hz > 6500.0f)
-                    gdb += eqAmt * jlimit(2.0f, 4.6f, 2.0f + 0.28f * bgFit) * jlimit(0.0f, 1.0f, std::log2(hz / 6500.0f) / 0.47f) // v20 air shelf fitted by brightness gap
+                    gdb += eqAmt * jlimit(1.4f, 3.2f, 1.4f + 0.18f * bgFit) * jlimit(0.0f, 1.0f, std::log2(hz / 6500.0f) / 0.47f) // v21 air shelf pulled back, still fitted by brightness gap
                                        * jlimit(0.0f, 1.0f, std::log2(12500.0f / hz) / 0.35f);
                 // v18 P0: biases/shelf go BEFORE the final caps, then the
                 // result is re-clamped -- caps are invariants, so a bias can
@@ -3080,13 +3277,13 @@ private:
         // Gentler, higher threshold than v7 (mine.level-2 crushed an already-loud usual
         // chain into mud); ratio capped and scaled by Amount. Auto-level makes up level.
         threshold = ready ? jlimit(-11.0f, -2.0f, mine.level + 14.0f) : 0.0f; // v16 gentler still: comp was raising tails/squashing loud // +3 dB vs v9: dynamics were squashed (crest 8.1, LRA 2.6)
-        compRatio = ready ? 1.0f + lastAmount * jlimit(0.2f, 1.9f, (mine.range - ref.range) / 1.6f + 1.2f) : 1.0f; // v20: wider fitted ratio range/slope (phrase-internal compression is a copy job)
+        compRatio = ready ? 1.0f + lastAmount * jlimit(0.15f, 2.1f, (mine.range - ref.range) / 1.3f + 1.2f) : 1.0f; // v21: wider fitted ratio slope (range difference separates refs); Punch trim moves it live
         // Attack/release from the reference character: a punchy high-crest
         // reference keeps a slower attack (transients survive), a squashed
         // low-crest one gets a fast attack; a spacious reference gets a longer
         // release so gain does not pump against its own tail.
-        compAttack = ready ? jlimit(8.0f, 18.0f, 8.0f + (ref.crest - 8.0f) * 0.8f) : 12.0f; // v16: Claude ~15 ms attack, transients/loud RMS survive
-        compRelease = ready ? jlimit(45.0f, 85.0f, 44.0f + 41.0f * ref.space) : 70.0f; // v20: release fitted on unclamped space scale (0.70->73 ms, 1.0->85 ms); shorter release = less tail lift
+        compAttack = ready ? jlimit(7.0f, 20.0f, 7.0f + (ref.crest - 8.0f) * 1.0f) : 12.0f; // v21: attack fitted steeper by reference crest (divergence)
+        compRelease = ready ? jlimit(42.0f, 90.0f, 40.0f + 42.0f * ref.space) : 70.0f; // v21: release fitted on unclamped space (0.54->63 ms, 0.77->72, 1.23->90 cap)
         fitReady = ready;
     }
 
@@ -3103,9 +3300,10 @@ private:
     std::atomic<int> count { 0 };
     std::atomic<float> threshold { 0.0f }, compRatio { 1.0f }, compAttack { 5.0f }, compRelease { 90.0f };
     Limiter lim;
-    AudioBuffer<float> iso;
+    AudioBuffer<float> iso, isoDry; // v21: isoDry = approximate de-processed reference vocal for compare
     std::atomic<bool> fitReady { false };
     double dryE = 0, wetE = 0, outE = 0;
+    float previewGainSm = 0.7f; // v21 level-matched preview gain (audio thread only)
     float autoGain = 1, matchGain = 1, airLow[2] {}, airBand[2] {}, echoLow[2] {}, echoHpLow[2] {}, bypassMix = 0;
     float verbHpLow[2] {}, verbLpLow[2] {}, postLow[2] {}, driveState[2] {}, driveHpLow[2] {}, sideHpLow = 0, sideLpLow = 0;
     float presLow[2] {}, presLow2[2] {}, presLp[2] {}, presLp2[2] {}, shLow[2] {}, shLow2[2] {}, shLp[2] {}, shLp2[2] {}, dblHpLow = 0, dblLpLow = 0, toneGate = 0, dblPhase = 0; int dblPos = 0; // v19 + v20 2-pole band stages
@@ -3117,6 +3315,7 @@ private:
     int verbPos = 0;
     float inPeakEnv = 0, outPeakEnv = 0, grEnv = 0;
     float smAmt = 0.5f, smAir = 0, smDeess = 0, smDrive = 0, smReverb = 0, smDelay = 0, smWidth = 0, smGainDb = 0;
+    float smBright = 0, smGap = 50, smWidthTrim = 0, smEchoTrim = 0, smPunch = 0; // v21 trim smoothing (audio thread only)
     float hannTable[4097] {};
     float smoothLogRatio = 0, lastVoicedPeriod = 0, lastSynthPeriod = 0, synSpacing = 0; // lastSynthPeriod: v19 hardening, synthesis-timeline period for the octave guard (detector runs ahead, its lastVoicedPeriod is the future)
     double candSincePos = -1.0, lastVoicedPos = -1.0e9; // merge: held-note ripe timer + unvoiced reset clock (synthesis timeline)
@@ -3125,6 +3324,7 @@ private:
     bool levelAcquired = false; // audio thread only
     int fitKey = -1;
     std::atomic<bool> suggest { false };
+    float undoParams[29] {}; bool undoValid = false, undoRestoreLevel = false; // v21 undo snapshot, message thread only
     double sr = 44100, songRate = 44100, playPos = 0;
     float lastAmount = 0, phase = 0, ratio = 1, target = 1, mix = 0, sib = 0, lowState[2] {}, half = 0, smoothNote = -1.0f;
     float pitchLow = 0, voiceConf = 0, noteHist[5] {};
@@ -3144,7 +3344,8 @@ public:
     {
         for (Component* c : std::initializer_list<Component*> { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load,
                                                                &tune, &bypass, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &status, &info, &source, &flip, &reset, &modeBox, &tuneModeBox, &list, &vocalVol, &vocalVolLabel, &beatKeyLabel,
-                                                               &pro11Btn, &builtinBtn, &panelClose, &panelKey, &panelScale, &panelVoice, &panelAutoKey, &panelNote, &panelKeyLabel })
+                                                               &pro11Btn, &builtinBtn, &panelClose, &panelKey, &panelScale, &panelVoice, &panelAutoKey, &panelNote, &panelKeyLabel,
+                                                               &moreBtn, &saveFitBtn, &exportBtn, &undoBtn, &panelInfo }) // v21 More-controls panel
             addAndMakeVisible(c);
         const char* names[] = { "Song", "Presets", "Voice" };
         for (int i = 0; i < 3; ++i) { tabs[i].setButtonText(names[i]); tabs[i].onClick = [this, i] { if (i != 0) p.stopPreview(); tab = i; resized(); repaint(); }; } // v18: preview auto-stops off the Song tab
@@ -3202,7 +3403,7 @@ public:
         list.setTooltip("Saved fit presets, named by song.");
         int focusOrder = 1;
         for (Component* c : std::initializer_list<Component*> { &tabs[0], &tabs[1], &tabs[2], &open, &play, &source, &learn, &bypass,
-                                                               &vocalVol, &tuneModeBox, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &flip, &modeBox, &reset, &list, &save, &load })
+                                                               &vocalVol, &tuneModeBox, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &flip, &modeBox, &moreBtn, &reset, &list, &save, &load })
         {
             c->setWantsKeyboardFocus(true);
             c->setMouseClickGrabsKeyboardFocus(true);
@@ -3210,7 +3411,8 @@ public:
         }
         list.setTitle(list.getTooltip());
         for (int i = 0; i < 9; ++i) if (i != 5) { knobs[i].setWantsKeyboardFocus(true); knobs[i].setExplicitFocusOrder(focusOrder++); }
-        source.onClick = [this] { p.isolated = ! p.isolated; };
+        source.onClick = [this] { p.refHear = (p.refHear.load() + 1) % 3; }; // v21 cycle Song / Vocal solo / Vocal dry-ish
+        source.setTooltip("What Play ref plays: the reference Song, its Vocal solo (basic isolation, some beat leaks), or Vocal dry-ish (tails/brightness reduced - baked reverb/tune cannot truly be removed). Level-matched to your fitted vocal; stop Play ref to hear yours. A/B Bypass = your dry vocal.");
         flip.onClick = [this] { p.flipKey(); };
         reset.onClick = [this] { p.resetToFit(); };
         list.setTextWhenNothingSelected("Choose a preset");
@@ -3260,13 +3462,49 @@ public:
                 panelSa.add(new SliderParameterAttachment(*pp[i], panelSliders[i]));
             }
         }
+        // v21 More-controls trims: same row geometry as the autotune panel
+        // sliders (label 72..230, slider 238..568), 5 rows, no overlap.
+        {
+            AudioParameterFloat* tp[] = { p.brightness, p.gapCleanup, p.widthTrim, p.echoTrim, p.punch };
+            const char* tl[] = { "Brightness", "Gap Cleanup", "Width Trim", "Echo/Space Trim", "Punch" };
+            const char* tt[] = {
+                "Brightness trim around the fitted sound. 0 = fitted, + = brighter/more presence+air, - = darker. Saved in presets.",
+                "Gap Cleanup: 50 = fitted tightening, higher = tails sink more between phrases, lower = looser/wetter gaps. Saved in presets.",
+                "Width Trim around the fitted width. 0 = fitted, + = wider doubles/side, - = narrower/more centred. Saved in presets.",
+                "Echo/Space Trim around the fitted echo+reverb level. 0 = fitted, + = wetter, - = drier. Saved in presets.",
+                "Punch: + = more compression, upfront/squashed; - = gentler, more natural dynamics. 0 = fitted. Saved in presets." };
+            for (int i = 0; i < 5; ++i)
+            {
+                addAndMakeVisible(trimSliders[i]); addAndMakeVisible(trimLabels[i]);
+                trimSliders[i].setSliderStyle(Slider::LinearHorizontal);
+                trimSliders[i].setTextBoxStyle(Slider::TextBoxRight, false, 64, 22);
+                trimSliders[i].setTooltip(tt[i]);
+                trimLabels[i].setText(tl[i], dontSendNotification);
+                trimSa.add(new SliderParameterAttachment(*tp[i], trimSliders[i]));
+            }
+        }
+        moreBtn.setButtonText("More controls");
+        moreBtn.setTooltip("Brightness, Gap Cleanup, Width, Echo/Space and Punch trims around the fitted sound, plus Save fit.");
+        moreBtn.onClick = [this] { setPanel(panelOpen == 3 ? 0 : 3); };
+        saveFitBtn.setButtonText("Save fit preset");
+        saveFitBtn.setTooltip("Save the current fitted chain (knobs + trims + beat key) as a preset named by song. Load it from the Presets tab.");
+        saveFitBtn.onClick = [this] { p.savePreset(); };
+        exportBtn.setButtonText("Export preset");
+        exportBtn.setTooltip("Export the current fitted chain (knobs + trims + beat key) to a .voicefit file you choose. Load it from the Presets tab.");
+        exportBtn.onClick = [this] { choose("*.voicefit", true, [this](File f) { p.exportPreset(f); }); };
+        undoBtn.setButtonText("Undo fit knobs");
+        undoBtn.setTooltip("Put the knobs/trims back to before the last fit or Reset. Beat key is never touched; the fitted profile stays.");
+        undoBtn.onClick = [this] { p.undoFitKnobs(); };
+        panelInfo.setJustificationType(Justification::topLeft);
+        panelInfo.setFont(FontOptions(12.0f)); panelInfo.setColour(Label::textColourId, Colour(0xffa9a9c0));
+        bypass.setTooltip("A/B compare: level-matched bypass of VoiceFit (crossfaded, no click). On = your normal chain only.");
         setPanel(0);
         // v11 interface: Chainpull-dark panels, one accent colour, readable
         // knobs, Vocal Volume impossible to miss. Layout only: every control,
         // parameter and behaviour is unchanged from v10.
         for (auto* b : { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load, &source,
                          &flip, &reset, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &modeBox, &tuneModeBox,
-                         &pro11Btn, &builtinBtn, &panelClose, &panelKey, &panelScale, &panelVoice, &panelAutoKey })
+                         &pro11Btn, &builtinBtn, &panelClose, &panelKey, &panelScale, &panelVoice, &panelAutoKey, &moreBtn, &saveFitBtn, &exportBtn, &undoBtn })
         {
             b->setColour(TextButton::buttonColourId, Colour(0xff1d1d28));
             b->setColour(TextButton::textColourOffId, Colour(0xffe8e8f0));
@@ -3305,6 +3543,19 @@ public:
         panelNote.setFont(FontOptions(12.5f));
         panelKeyLabel.setColour(Label::textColourId, Colour(0xffa9a9c0));
         panelKeyLabel.setFont(FontOptions(12.0f).withStyle("Bold"));
+        moreBtn.setColour(TextButton::buttonColourId, Colour(0xff14324f));
+        saveFitBtn.setColour(TextButton::buttonColourId, Colour(0xff14324f));
+        for (int i = 0; i < 5; ++i)
+        {
+            trimSliders[i].setColour(Slider::trackColourId, Colour(0xff4aa8ff));
+            trimSliders[i].setColour(Slider::backgroundColourId, Colour(0xff26263a));
+            trimSliders[i].setColour(Slider::thumbColourId, Colours::white);
+            trimSliders[i].setColour(Slider::textBoxTextColourId, Colours::white);
+            trimSliders[i].setColour(Slider::textBoxBackgroundColourId, Colour(0xff17171f));
+            trimSliders[i].setColour(Slider::textBoxOutlineColourId, Colour(0xff33334a));
+            trimLabels[i].setColour(Label::textColourId, Colour(0xffe8e8f0));
+            trimLabels[i].setFont(FontOptions(13.0f).withStyle("Bold"));
+        }
         for (int i = 0; i < 7; ++i)
         {
             panelSliders[i].setColour(Slider::trackColourId, Colour(0xff4aa8ff));
@@ -3399,7 +3650,7 @@ public:
         g.setColour(Colours::white); g.setFont(FontOptions(24.0f).withStyle("Bold"));
         g.drawText("VoiceFit", 16, 6, 160, 30, Justification::centredLeft);
         g.setColour(Colour(0xffa9a9c0)); g.setFont(FontOptions(12.0f).withStyle("Bold"));
-        g.drawText("v20", 132, 14, 40, 18, Justification::centredLeft); // version visible so the installed build can be verified at a glance
+        g.drawText("v21", 132, 14, 40, 18, Justification::centredLeft); // version visible so the installed build can be verified at a glance
         g.setColour(Colour(0xff4aa8ff)); g.setFont(FontOptions(12.0f).withStyle("Bold"));
         g.drawText("go listen to pradaxshay rn or else", 16, 36, 300, 16, Justification::centredLeft);
         // Panels behind waveform / status / vocal volume / knobs.
@@ -3516,7 +3767,7 @@ public:
             g.setColour(Colour(0xff14141e)); g.fillRoundedRectangle(r, 14.0f);
             g.setColour(Colour(0xff4aa8ff)); g.drawRoundedRectangle(r, 14.0f, 1.5f);
             g.setColour(Colours::white); g.setFont(FontOptions(20.0f).withStyle("Bold"));
-            g.drawText(panelOpen == 1 ? "Auto-Tune Pro 11" : "Built-in Auto-Tune", 72, 70, 380, 28, Justification::centredLeft);
+            g.drawText(panelOpen == 1 ? "Auto-Tune Pro 11" : panelOpen == 2 ? "Built-in Auto-Tune" : "More controls", 72, 70, 380, 28, Justification::centredLeft); // v21 panel 3
             g.setColour(Colour(0xff4aa8ff)); g.setFont(FontOptions(11.0f).withStyle("Bold"));
             g.drawText("go listen to pradaxshay rn or else", 72, 100, 380, 14, Justification::centredLeft);
         }
@@ -3526,14 +3777,17 @@ public:
         if (which != 0) p.stopPreview(); // v18: no preview blaring under a settings panel
         panelOpen = which;
         const bool openPanel = which != 0;
-        panelClose.setVisible(openPanel); panelKey.setVisible(openPanel); panelScale.setVisible(openPanel);
-        panelVoice.setVisible(openPanel); panelAutoKey.setVisible(which == 2); // v18: Auto Key is Built-in only, hidden in Pro 11 panel
-        panelNote.setVisible(openPanel); panelKeyLabel.setVisible(openPanel);
-        for (int i = 0; i < 7; ++i) { panelSliders[i].setVisible(openPanel); panelLabels[i].setVisible(openPanel); }
+        panelClose.setVisible(openPanel);
+        panelKey.setVisible(which == 1 || which == 2); panelScale.setVisible(which == 1 || which == 2);
+        panelVoice.setVisible(which == 1 || which == 2); panelAutoKey.setVisible(which == 2); // v18: Auto Key is Built-in only, hidden in Pro 11 panel
+        panelNote.setVisible(openPanel); panelKeyLabel.setVisible(which == 1 || which == 2);
+        for (int i = 0; i < 7; ++i) { panelSliders[i].setVisible(which == 1 || which == 2); panelLabels[i].setVisible(which == 1 || which == 2); }
+        for (int i = 0; i < 5; ++i) { trimSliders[i].setVisible(which == 3); trimLabels[i].setVisible(which == 3); } // v21
+        saveFitBtn.setVisible(which == 3); exportBtn.setVisible(which == 3); undoBtn.setVisible(which == 3); panelInfo.setVisible(which == 3); // v21 extras
         // v12: main controls must not draw through the settings panel.
         for (Component* c : std::initializer_list<Component*> { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load,
                                                                &bypass, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &status, &info, &source, &flip, &reset, &modeBox, &tuneModeBox, &list, &vocalVol, &vocalVolLabel, &beatKeyLabel,
-                                                               &pro11Btn, &builtinBtn, &tune })
+                                                               &pro11Btn, &builtinBtn, &tune, &moreBtn }) // v21: More button hides under any panel
             c->setVisible(! openPanel);
         for (int i = 0; i < 9; ++i) if (i != 5) { knobs[i].setVisible(! openPanel); labels[i].setVisible(! openPanel); }
         panelKeyLabel.setText(which == 1 ? "Beat Key / Scale / Voice Type (match in Antares)"
@@ -3545,6 +3799,9 @@ public:
         else if (which == 2)
             panelNote.setText("These drive the Built-in tuner directly (Auto Key included, Built-in only). Tune Strength is the main-screen knob; "
                               "Retune 0-6 = hard snap, 20+ = glide. Best first on a dry vocal.", dontSendNotification);
+        else if (which == 3)
+            panelNote.setText("Trims around the fitted sound, saved in state and presets. 0 = fitted (Gap Cleanup 50 = fitted). "
+                              "A fresh fit keeps your trims; Reset to fit puts them back to neutral.", dontSendNotification); // v21
         resized(); repaint();
     }
     void resized() override
@@ -3562,6 +3819,14 @@ public:
             panelLabels[i].setBounds(72, y, 158, 30);
             panelSliders[i].setBounds(238, y, 330, 30);
         }
+        for (int i = 0; i < 5; ++i) // v21 trims: same rows, last ends y=462, panel bottom 608
+        {
+            const int y = 240 + i * 48;
+            trimLabels[i].setBounds(72, y, 158, 30);
+            trimSliders[i].setBounds(238, y, 330, 30);
+        }
+        saveFitBtn.setBounds(72, 486, 180, 34); exportBtn.setBounds(260, 486, 180, 34); undoBtn.setBounds(448, 486, 120, 34); // v21: button row below trims, inside panel, no overlap
+        panelInfo.setBounds(72, 530, 496, 62); // v21 fit-confidence readout, panel bottom 608
         open.setBounds(16, 190, 90, 28); play.setBounds(112, 190, 90, 28); learn.setBounds(208, 190, 140, 28);
         source.setBounds(354, 190, 140, 28); bypass.setBounds(500, 190, 124, 28);
         status.setBounds(16, 226, 608, 22); info.setBounds(16, 248, 608, 22);
@@ -3570,7 +3835,7 @@ public:
         keyDown.setBounds(244, 328, 30, 30); keyVal.setBounds(278, 328, 52, 30); keyUp.setBounds(334, 328, 30, 30);
         scaleVal.setBounds(368, 328, 84, 30); useSongKeyBtn.setBounds(456, 328, 168, 30);
         tuneModeBox.setBounds(16, 328, 140, 30);
-        flip.setBounds(164, 362, 110, 24); modeBox.setBounds(282, 362, 90, 24); reset.setBounds(498, 362, 126, 24);
+        flip.setBounds(164, 362, 110, 24); modeBox.setBounds(282, 362, 90, 24); moreBtn.setBounds(380, 362, 110, 24); reset.setBounds(498, 362, 126, 24); // v21: More controls fills the empty 372..498 slot, no overlap
         list.setBounds(160, 104, 320, 28); save.setBounds(210, 142, 100, 30); load.setBounds(330, 142, 100, 30);
         for (int i = 0; i < 9; ++i)
         {
@@ -3609,7 +3874,7 @@ private:
     void timerCallback() override
     {
         if (seen != p.saved) refresh();
-        source.setButtonText(p.isolated ? "Hear: Isolated" : "Hear: Original");
+        source.setButtonText(p.refHear.load() == 1 ? "Ref: Vocal solo" : p.refHear.load() == 2 ? "Ref: Vocal dry-ish" : "Ref: Song"); // v21 compare source
         {
             const ScopedLock sl(p.lock);
             // v18 P0: warnings FIRST (they were clipped off the end), info
@@ -3635,7 +3900,7 @@ private:
             // v20: fitted estimates on the status tooltip (no layout
             // change) so a fit can be logged for acceptance --knobs-json
             // and divergence between references can be checked, not guessed.
-            status.setTooltip("Fitted estimates (refit to land v20 ranges): space "
+            status.setTooltip("Fitted estimates (refit to land v21 ranges): space "
                 + String(p.spaceEst.load(), 2) + " widthEst " + String(p.widthEst.load(), 2)
                 + " brightGap " + String(p.brightGap.load(), 1) + " dB"
                 + " | knobs reverb " + String(p.reverbAmt->get(), 2)
@@ -3644,7 +3909,12 @@ private:
                 + " width " + String(p.width->get(), 2)
                 + " deess " + String(p.deess->get(), 2)
                 + " air " + String(p.air->get(), 2)
-                + " formant " + String(roundToInt(p.formant->get())));
+                + " formant " + String(roundToInt(p.formant->get()))
+                + " | trims bright " + String(roundToInt(p.brightness->get()))
+                + " gap " + String(roundToInt(p.gapCleanup->get()))
+                + " width " + String(roundToInt(p.widthTrim->get()))
+                + " echo " + String(roundToInt(p.echoTrim->get()))
+                + " punch " + String(roundToInt(p.punch->get()))); // v21 loggable trims
             const int tmIdx = p.tuneMode->getIndex();
             const String beatKey = p.key->choices[p.key->getIndex()] + " " + p.scale->choices[p.scale->getIndex()];
             const String panelVals = "Retune " + String(roundToInt(p.retuneSpeed->get()))
@@ -3674,8 +3944,19 @@ private:
                        : "Use song key (fit a song first)");
             useSongKeyBtn.setEnabled(p.fitKeyPublic >= 0);
             learn.setButtonText(p.learning ? "Stop" : p.mine.valid ? "Relearn" : "Learn my voice");
+            undoBtn.setEnabled(p.hasUndo()); // v21
+            if (panelOpen == 3) // v21 fit-confidence readout, honest isolation stage
+                panelInfo.setText(! p.ref.valid ? "No fit yet. Open or drop a reference song, then Play ref to compare."
+                    : "Fit: key " + VoiceFit::keyName(p.fitKeyPublic) + " " + String(roundToInt(p.conf.load() * 100)) + "%"
+                      + (p.halvesAgree.load() ? " agree" : " disagree") + " | hard " + String(roundToInt(p.hardness.load() * 100)) + "%"
+                      + " | echo " + String(roundToInt(p.delayEst.load() * 1000.0f)) + "ms "
+                      + (p.delaySrc.load() == 3 ? "tempo guess" : p.delaySrc.load() >= 1 ? "measured" : "no echo found")
+                      + "\nEstimates: space " + String(p.spaceEst.load(), 2) + " width " + String(p.widthEst.load(), 2)
+                      + " brightGap " + String(p.brightGap.load(), 1) + " dB"
+                      + "\nIsolation: basic (some beat leaks; Spleeter not bundled). Dry-ish = approximate, baked fx cannot truly be removed.",
+                    dontSendNotification);
         }
-        play.setButtonText(p.playing ? "Stop song" : "Play");
+        play.setButtonText(p.playing ? "Stop ref" : "Play ref"); // v21: preview is the A/B reference side
         tune.setButtonText("Tuning"); tune.setVisible(false);
         // paint() only draws static song/voice graphics: repaint on transitions
         // (busy/playing/tab), not 10x/sec forever.
@@ -3688,14 +3969,16 @@ private:
     VoiceFit& p;
     int tab = 0, lastTab = -1;
     bool wasActive = true;
-    TextButton tabs[3], open { "Open" }, play, learn, source, flip { "Relative key" }, reset { "Reset to fit" }, save { "Save" }, load { "Load" }, tune, bypass { "Bypass" };
+    TextButton tabs[3], open { "Open" }, play, learn, source, flip { "Relative key" }, reset { "Reset to fit" }, save { "Save" }, load { "Load" }, tune, bypass { "A/B Bypass" }; // v21: existing level-matched bypass, labelled as the A/B compare it is
     TextButton keyDown, keyVal, keyUp, scaleVal, modeBox, tuneModeBox, useSongKeyBtn; // steppers/cycles, no popups
     TextButton pro11Btn, builtinBtn, panelClose, panelKey, panelScale, panelVoice, panelAutoKey;
-    Label panelNote, panelKeyLabel, panelLabels[7];
-    Slider panelSliders[7];
-    OwnedArray<SliderParameterAttachment> panelSa;
+    TextButton moreBtn, saveFitBtn, exportBtn, undoBtn; // v21
+    Label panelInfo; // v21 fit-confidence readout (More panel)
+    Label panelNote, panelKeyLabel, panelLabels[7], trimLabels[5];
+    Slider panelSliders[7], trimSliders[5];
+    OwnedArray<SliderParameterAttachment> panelSa, trimSa;
     std::unique_ptr<ButtonParameterAttachment> aka;
-    int panelOpen = 0; // 0 none, 1 Pro 11 settings, 2 Built-in settings
+    int panelOpen = 0; // 0 none, 1 Pro 11 settings, 2 Built-in settings, 3 More controls (v21)
     // v20 region drag state (message thread only)
     bool regionDragging = false;
     float dragStartX = 0.0f, dragCurX = 0.0f, dragMaxTravel = 0.0f;
