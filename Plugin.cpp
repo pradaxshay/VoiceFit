@@ -3,6 +3,40 @@
 #include <cstdio> // v20: snprintf in region-drag label helper
 using namespace juce;
 
+// v23 SPLEETER BEAT-REMOVER (Shayan rejected basic isolation: beat still
+// there). Offline separation proven first (separate.py, same STFT/mask/
+// gate recipe ported below): gap reduction 45.0 dB, sub 20-120 Hz
+// -71.7 dB, loud retention -2.8 dB on the Nettspend reference.
+// Integration per v20/SPLEETER-INTEGRATION-DESIGN.md: Deezer Spleeter
+// 2-stem ONNX (code+weights MIT per JOSS own-use notices; sherpa-onnx
+// conversion Apache-2.0), ONNX Runtime MIT DYNAMICALLY loaded by full
+// path (never a static import: missing DLL/models can never stop the
+// plugin loading in FL), model sha256 pinned and checked at load,
+// graceful fallback to the v22 basic coherence isolation labelled
+// "iso basic" vs "iso Spleeter", hybrid profile (bands 26-27 above
+// Spleeter's ~11 kHz ceiling come from the basic isolate, level-matched
+// in the 7-10 kHz overlap), in-memory only (separated vocal is never
+// written to disk by the fit; only his explicit Export button writes),
+// progress % + Cancel while pulling the vocal out, region refits reuse
+// the in-memory separation. Ref solo/dry-ish preview + export and the
+// fit isolation all use the Spleeter vocal when it ran. No new params,
+// state magic 0x56460012 unchanged, old states load exactly, top text
+// exact, manual beat key never overwritten, both tuning modes kept,
+// audio thread untouched (separation is pool-thread fit work only).
+// Build note: CI copies onnxruntime_c_api.h (pinned ORT release) next
+// to Plugin.cpp; without it __has_include compiles the fallback only,
+// so the build stays green and the plugin honestly reports iso basic.
+#if defined(_WIN32) && defined(__has_include) && __has_include("onnxruntime_c_api.h")
+ #define VF_SPLEETER 1
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+ #include "onnxruntime_c_api.h"
+#else
+ #define VF_SPLEETER 0
+#endif
+
 // v22 (offline, NOT built/installed/heard): Shayan on v21: getting better,
 // keep working. Honest v21 fails: Nettspend/Function knobs barely diverged
 // (only Distortion/Width; space pinned 1.23 both, Air capped 0.55 both),
@@ -1031,6 +1065,486 @@ static std::vector<float> isolate(const AudioBuffer<float>& in, double sr, bool 
     return out;
 }
 
+
+// ================= v23 Spleeter beat-remover (pool thread only) =================
+// Port of the proven offline recipe (spleeter/separate.py): 44.1 kHz
+// stereo, STFT 4096/1024 periodic Hann, magnitude segments T=512 hop 256
+// (overlap-averaged estimates, exactly as proven; single-split inference
+// verified identical to batched offline), Wiener mask^1.5, >11 kHz
+// decaying top-band extension (keeps preset air, not full hats), gentle
+// gap gate from 300 Hz-5 kHz vocal energy. Any failure at any step
+// returns ok=false with a plain note and the caller falls back to the
+// basic coherence isolation -- a fit must never fail because the model did.
+struct SpleeterResult
+{
+    bool ok = false;
+    bool cancelled = false;
+    String note;
+    AudioBuffer<float> stereo;      // at the reference sample rate, exact length
+    std::vector<float> mono;        // mid of stereo, for analyse()
+};
+
+// Small self-contained SHA-256 (model hash pin; no extra JUCE module).
+static String sha256OfFile(const File& f)
+{
+    static const uint32 K[64] = {
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2 };
+    uint32 h[8] = { 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19 };
+    auto rotr = [](uint32 x, int n) { return (x >> n) | (x << (32 - n)); };
+    std::unique_ptr<FileInputStream> in(f.createInputStream());
+    if (in == nullptr) return {};
+    uint64 total = 0;
+    uint8 block[64]; int blockLen = 0;
+    auto process = [&](const uint8* b)
+    {
+        uint32 w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = (uint32(b[4*i]) << 24) | (uint32(b[4*i+1]) << 16) | (uint32(b[4*i+2]) << 8) | uint32(b[4*i+3]);
+        for (int i = 16; i < 64; ++i)
+        {
+            const uint32 s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >> 3);
+            const uint32 s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32 a=h[0],bb=h[1],c=h[2],d=h[3],e=h[4],ff=h[5],g=h[6],hh=h[7];
+        for (int i = 0; i < 64; ++i)
+        {
+            const uint32 S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+            const uint32 ch = (e & ff) ^ (~e & g);
+            const uint32 t1 = hh + S1 + ch + K[i] + w[i];
+            const uint32 S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+            const uint32 mj = (a & bb) ^ (a & c) ^ (bb & c);
+            const uint32 t2 = S0 + mj;
+            hh=g; g=ff; ff=e; e=d+t1; d=c; c=bb; bb=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=bb; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=ff; h[6]+=g; h[7]+=hh;
+    };
+    uint8 buf[65536];
+    while (! in->isExhausted())
+    {
+        const int got = in->read(buf, int(sizeof(buf)));
+        if (got <= 0) break;
+        total += uint64(got);
+        int pos = 0;
+        while (pos < got)
+        {
+            const int take = jmin(64 - blockLen, got - pos);
+            std::memcpy(block + blockLen, buf + pos, size_t(take));
+            blockLen += take; pos += take;
+            if (blockLen == 64) { process(block); blockLen = 0; }
+        }
+    }
+    const uint64 bits = total * 8;
+    block[blockLen++] = 0x80;
+    if (blockLen > 56) { while (blockLen < 64) block[blockLen++] = 0; process(block); blockLen = 0; }
+    while (blockLen < 56) block[blockLen++] = 0;
+    for (int i = 7; i >= 0; --i) block[blockLen++] = uint8(bits >> (8 * i));
+    process(block);
+    String out;
+    for (int i = 0; i < 8; ++i) out += String::toHexString(int(h[i])).paddedLeft('0', 8);
+    return out;
+}
+
+// Cubic (Catmull-Rom) resample of one channel; gentle one-pole pre-LP
+// when downsampling hard so 96 kHz references do not alias into the nets.
+static std::vector<float> resampleChannel(const float* in, int len, double srIn, double srOut, int outLen)
+{
+    std::vector<float> src(in, in + len);
+    if (srIn > srOut * 1.2)
+    {
+        const double k = 1.0 - std::exp(-2.0 * MathConstants<double>::pi * (srOut * 0.45) / srIn);
+        double lp = 0;
+        for (auto& v : src) { lp += k * (v - lp); v = float(lp); }
+    }
+    std::vector<float> out((size_t) jmax(0, outLen), 0.0f);
+    const double step = srIn / srOut;
+    for (int i = 0; i < outLen; ++i)
+    {
+        const double pos = i * step;
+        const int j = int(pos);
+        const float t = float(pos - j);
+        auto at = [&](int idx) { return src[(size_t) jlimit(0, len - 1, idx)]; };
+        const float p0 = at(j - 1), p1 = at(j), p2 = at(j + 1), p3 = at(j + 2);
+        out[(size_t) i] = finiteClamp(0.5f * ((2.0f * p1) + (-p0 + p2) * t
+            + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t * t
+            + (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t * t * t), -4.0f, 4.0f, 0.0f);
+    }
+    return out;
+}
+
+#if VF_SPLEETER
+static File spleeterPluginDir()
+{
+    wchar_t path[32768] {};
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&spleeterPluginDir), &hm)
+        && GetModuleFileNameW(hm, path, DWORD(sizeof(path) / sizeof(path[0]))) > 0)
+        return File(String(path)).getParentDirectory();
+    return File::getSpecialLocation(File::currentExecutableFile).getParentDirectory();
+}
+#endif
+
+static SpleeterResult spleeterSeparate(const AudioBuffer<float>& in, double sr,
+                                       std::atomic<int>* progress,
+                                       std::atomic<bool>* cancel)
+{
+    SpleeterResult res;
+#if ! VF_SPLEETER
+    (void) in; (void) sr; (void) progress; (void) cancel;
+    res.note = "Spleeter not in this build (no ONNX Runtime header at build time)";
+    return res;
+#else
+    const int len = in.getNumSamples();
+    if (len < 8192 || ! (sr >= 8000.0 && sr <= 192000.0))
+    { res.note = "reference too short for Spleeter"; return res; }
+    // Model folder search: AppData first (survives binary swaps during
+    // version iteration), then beside the plugin binary, then the VST3
+    // bundle Resources layout. First folder holding both models wins.
+    const File pluginDir = spleeterPluginDir();
+    const File candidates[] = {
+        File::getSpecialLocation(File::userApplicationDataDirectory)
+            .getChildFile("VoiceFit").getChildFile("models"),
+        pluginDir.getChildFile("VoiceFit-models"),
+        pluginDir.getChildFile("voicefit-models"),
+        pluginDir.getParentDirectory().getParentDirectory()
+            .getChildFile("Resources").getChildFile("voicefit-models"),
+        pluginDir.getParentDirectory()
+            .getChildFile("Resources").getChildFile("voicefit-models"),
+        pluginDir
+    };
+    File modelDir;
+    for (const auto& d : candidates)
+        if (d.getChildFile("vocals.onnx").existsAsFile()
+            && d.getChildFile("accompaniment.onnx").existsAsFile())
+        { modelDir = d; break; }
+    if (modelDir == File())
+    { res.note = "Spleeter models not found (expected in AppData/VoiceFit/models)"; return res; }
+    const File vocalsFile = modelDir.getChildFile("vocals.onnx");
+    const File accompFile = modelDir.getChildFile("accompaniment.onnx");
+    if (sha256OfFile(vocalsFile) != "bdc16ab6bf6117ddd4842c19e80e40e2be188fc555295064d424616b0224ac97"
+        || sha256OfFile(accompFile) != "671ace17acd3720674a2bc14de32ac6292453dec20d9eb0ba4255d4ad8e3d8c0")
+    { res.note = "Spleeter model hash mismatch - not used"; return res; }
+    File dllFile = modelDir.getChildFile("onnxruntime.dll");
+    if (! dllFile.existsAsFile()) dllFile = pluginDir.getChildFile("onnxruntime.dll");
+    if (! dllFile.existsAsFile())
+        dllFile = pluginDir.getChildFile("VoiceFit-models").getChildFile("onnxruntime.dll");
+    if (! dllFile.existsAsFile())
+    { res.note = "onnxruntime.dll not found beside the Spleeter models"; return res; }
+    // Dynamic load by full path only. The handle is deliberately never
+    // freed: unloading a runtime FL may still reference is the crash we
+    // are avoiding; the OS reclaims it at process exit.
+    static HMODULE ortDll = nullptr;
+    static const OrtApi* api = nullptr;
+    if (api == nullptr)
+    {
+        ortDll = LoadLibraryExW(dllFile.getFullPathName().toWideCharPointer(), nullptr,
+                                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (ortDll == nullptr)
+        { res.note = "onnxruntime.dll failed to load"; return res; }
+        using GetApiBaseFn = const OrtApiBase* (ORT_API_CALL*)();
+        auto getBase = reinterpret_cast<GetApiBaseFn>(GetProcAddress(ortDll, "OrtGetApiBase"));
+        if (getBase == nullptr || getBase() == nullptr)
+        { res.note = "onnxruntime.dll has no OrtGetApiBase"; return res; }
+        api = getBase()->GetApi(ORT_API_VERSION);
+        if (api == nullptr)
+        { res.note = "onnxruntime.dll is older than the build header"; return res; }
+    }
+    String ortError;
+    auto check = [&](OrtStatus* st) -> bool
+    {
+        if (st == nullptr) return true;
+        ortError = String(api->GetErrorMessage(st));
+        api->ReleaseStatus(st);
+        return false;
+    };
+    OrtEnv* env = nullptr;
+    OrtSessionOptions* opts = nullptr;
+    OrtSession* sessV = nullptr;
+    OrtSession* sessA = nullptr;
+    OrtMemoryInfo* memInfo = nullptr;
+    auto cleanup = [&]
+    {
+        if (sessV != nullptr) { api->ReleaseSession(sessV); sessV = nullptr; }
+        if (sessA != nullptr) { api->ReleaseSession(sessA); sessA = nullptr; }
+        if (opts != nullptr) { api->ReleaseSessionOptions(opts); opts = nullptr; }
+        if (memInfo != nullptr) { api->ReleaseMemoryInfo(memInfo); memInfo = nullptr; }
+        if (env != nullptr) { api->ReleaseEnv(env); env = nullptr; }
+    };
+    if (! check(api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "VoiceFit", &env))
+        || ! check(api->CreateSessionOptions(&opts)))
+    { res.note = "Spleeter runtime init failed: " + ortError; cleanup(); return res; }
+    api->SetIntraOpNumThreads(opts, 4);
+    api->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL);
+    if (! check(api->CreateSession(env, vocalsFile.getFullPathName().toWideCharPointer(), opts, &sessV))
+        || ! check(api->CreateSession(env, accompFile.getFullPathName().toWideCharPointer(), opts, &sessA))
+        || ! check(api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memInfo)))
+    { res.note = "Spleeter model load failed: " + ortError; cleanup(); return res; }
+
+    // --- resample to 44.1 kHz stereo (mono upmixed L=R) ---
+    const double modelSr = 44100.0;
+    const int mLen = int(std::llround(len * modelSr / sr));
+    const int right = in.getNumChannels() > 1 ? 1 : 0;
+    std::vector<float> audio[2];
+    for (int c = 0; c < 2; ++c)
+        audio[c] = (std::abs(sr - modelSr) < 0.5)
+            ? std::vector<float>(in.getReadPointer(c == 0 ? 0 : right),
+                                 in.getReadPointer(c == 0 ? 0 : right) + len)
+            : resampleChannel(in.getReadPointer(c == 0 ? 0 : right), len, sr, modelSr, mLen);
+    if (int(audio[0].size()) != mLen) { res.note = "Spleeter resample failed"; cleanup(); return res; }
+
+    // --- STFT magnitude (bins 0..1023 of 4096, periodic Hann, centred) ---
+    const int FFTN = 4096, HOP = 1024, BINS = 1024, T = 512, SEG_HOP = 256;
+    const int frames = mLen / HOP + 1;
+    if (frames < 16) { res.note = "reference too short for Spleeter"; cleanup(); return res; }
+    std::vector<float> win((size_t) FFTN);
+    for (int i = 0; i < FFTN; ++i)
+        win[(size_t) i] = 0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / FFTN);
+    dsp::FFT fft(12);
+    std::vector<float> spec((size_t) 2 * FFTN);
+    auto stftFrame = [&](const std::vector<float>& x, int frame)
+    {
+        std::fill(spec.begin(), spec.end(), 0.0f);
+        const int start = frame * HOP - FFTN / 2;
+        for (int i = 0; i < FFTN; ++i)
+        {
+            const int t = start + i;
+            if (t >= 0 && t < mLen) spec[(size_t) i] = x[(size_t) t] * win[(size_t) i];
+        }
+        fft.performRealOnlyForwardTransform(spec.data());
+    };
+    // mag[ch][bin][frame]
+    std::vector<float> mag((size_t) 2 * BINS * frames);
+    auto magAt = [&](int ch, int bin, int frame) -> float&
+    { return mag[((size_t) ch * BINS + bin) * frames + frame]; };
+    for (int ch = 0; ch < 2; ++ch)
+        for (int f = 0; f < frames; ++f)
+        {
+            stftFrame(audio[ch], f);
+            for (int b = 0; b < BINS; ++b)
+            {
+                const float re = spec[(size_t) 2 * b], im = spec[(size_t) 2 * b + 1];
+                magAt(ch, b, f) = std::sqrt(re * re + im * im);
+            }
+        }
+    // --- segment inference, overlap-averaged estimates (proven recipe) ---
+    std::vector<int> starts;
+    for (int s0 = 0; s0 < jmax(frames - T + 1, 1); s0 += SEG_HOP) starts.push_back(s0);
+    if (frames > T && starts.back() != frames - T) starts.push_back(frames - T);
+    std::vector<float> estV((size_t) 2 * BINS * frames, 0.0f);
+    std::vector<float> estA((size_t) 2 * BINS * frames, 0.0f);
+    std::vector<float> cnt((size_t) frames, 0.0f);
+    std::vector<float> segIn((size_t) 2 * T * BINS);
+    const int64_t shape[4] = { 2, 1, T, BINS };
+    const char* inNames[1] = { "x" };
+    const char* outNames[1] = { "y" };
+    const int totalRuns = int(starts.size()) * 2;
+    int runIdx = 0;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        OrtSession* sess = pass == 0 ? sessV : sessA;
+        std::vector<float>& est = pass == 0 ? estV : estA;
+        for (int s0 : starts)
+        {
+            if (cancel != nullptr && cancel->load())
+            { res.cancelled = true; res.note = "cancelled"; cleanup(); return res; }
+            for (int ch = 0; ch < 2; ++ch)
+                for (int t = 0; t < T; ++t)
+                    for (int b = 0; b < BINS; ++b)
+                    {
+                        const int f = s0 + t;
+                        segIn[((size_t) ch * T + t) * BINS + b] =
+                            f < frames ? magAt(ch, b, f) : 0.0f;
+                    }
+            OrtValue* inTensor = nullptr;
+            OrtValue* outTensor = nullptr;
+            bool okRun = check(api->CreateTensorWithDataAsOrtValue(
+                memInfo, segIn.data(), segIn.size() * sizeof(float),
+                shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inTensor));
+            if (okRun)
+                okRun = check(api->Run(sess, nullptr, inNames,
+                                       const_cast<const OrtValue* const*>(&inTensor), 1,
+                                       outNames, 1, &outTensor));
+            float* outData = nullptr;
+            if (okRun) okRun = check(api->GetTensorMutableData(outTensor, (void**) &outData));
+            if (! okRun || outData == nullptr)
+            {
+                if (inTensor != nullptr) api->ReleaseValue(inTensor);
+                if (outTensor != nullptr) api->ReleaseValue(outTensor);
+                res.note = "Spleeter inference failed: " + ortError;
+                cleanup(); return res;
+            }
+            for (int ch = 0; ch < 2; ++ch)
+                for (int t = 0; t < T; ++t)
+                {
+                    const int f = s0 + t;
+                    if (f >= frames) break;
+                    for (int b = 0; b < BINS; ++b)
+                    {
+                        const float v = outData[((size_t) ch * T + t) * BINS + b];
+                        est[((size_t) ch * BINS + b) * frames + f] +=
+                            std::isfinite(v) ? jmax(0.0f, v) : 0.0f;
+                    }
+                }
+            api->ReleaseValue(inTensor);
+            api->ReleaseValue(outTensor);
+            ++runIdx;
+            if (progress != nullptr)
+                *progress = jlimit(0, 100, runIdx * 100 / jmax(1, totalRuns));
+        }
+        if (pass == 0)
+            for (int s0 : starts)
+                for (int t = 0; t < T && s0 + t < frames; ++t) cnt[(size_t) s0 + t] += 1.0f;
+    }
+    cleanup(); // sessions/env done; mask + iSTFT are plain DSP
+    // --- Wiener mask^1.5 in place into estV, gap gate from vocal energy ---
+    std::vector<float>& mask = estV;
+    for (size_t i = 0; i < mask.size(); ++i)
+    {
+        const float c = cnt[i % (size_t) frames];
+        const float v = c > 0 ? estV[i] / c : 0.0f;
+        const float a = c > 0 ? estA[i] / c : 0.0f;
+        const float m = (v * v) / (v * v + a * a + 1.0e-12f);
+        mask[i] = std::pow(jlimit(0.0f, 1.0f, m), 1.5f);
+    }
+    estA.clear(); estA.shrink_to_fit();
+    auto maskAt = [&](int ch, int bin, int frame) -> float
+    { return mask[((size_t) ch * BINS + bin) * frames + frame]; };
+    std::vector<float> ve((size_t) frames, 0.0f);
+    {
+        const int bLo = int(300.0 * FFTN / modelSr), bHi = int(5000.0 * FFTN / modelSr);
+        for (int f = 0; f < frames; ++f)
+        {
+            double sq = 0; int n = 0;
+            for (int ch = 0; ch < 2; ++ch)
+                for (int b = bLo; b <= jmin(bHi, BINS - 1); ++b)
+                { const float v = magAt(ch, b, f) * maskAt(ch, b, f); sq += double(v) * v; ++n; }
+            ve[(size_t) f] = float(std::sqrt(sq / jmax(1, n)));
+        }
+    }
+    mag.clear(); mag.shrink_to_fit();
+    auto uniformSmooth = [](std::vector<float>& x, int width)
+    {
+        if (x.empty() || width < 2) return;
+        const int half = width / 2;
+        std::vector<float> y(x.size());
+        for (int i = 0; i < int(x.size()); ++i) // edge-clamped, matches scipy mode='nearest' in separate.py
+        {
+            double run = 0;
+            for (int j = i - half; j <= i + half; ++j)
+                run += x[(size_t) jlimit(0, int(x.size()) - 1, j)];
+            y[(size_t) i] = float(run / width);
+        }
+        x.swap(y);
+    };
+    uniformSmooth(ve, 15);
+    const float veLo = percentileOf(ve, 20.0f), veHi = percentileOf(ve, 70.0f);
+    std::vector<float> gate((size_t) frames);
+    for (int f = 0; f < frames; ++f)
+        gate[(size_t) f] = 0.12f + 0.88f * jlimit(0.0f, 1.0f,
+            (ve[(size_t) f] - veLo) / jmax(1.0e-12f, veHi - veLo));
+    uniformSmooth(gate, 7);
+    // --- iSTFT with mix phase; >11 kHz decaying top-band extension ---
+    std::vector<float> outCh[2];
+    std::vector<float> norm((size_t) mLen, 0.0f);
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        outCh[ch].assign((size_t) mLen, 0.0f);
+        if (ch == 0) std::fill(norm.begin(), norm.end(), 0.0f);
+        for (int f = 0; f < frames; ++f)
+        {
+            if ((f & 255) == 0 && cancel != nullptr && cancel->load())
+            { res.cancelled = true; res.note = "cancelled"; return res; }
+            float top = 0;
+            for (int b = 1000; b < BINS; ++b) top += maskAt(ch, b, f) / 24.0f;
+            stftFrame(audio[ch], f);
+            const float g = gate[(size_t) f];
+            for (int b = 0; b <= FFTN / 2; ++b)
+            {
+                float m;
+                if (b < BINS) m = maskAt(ch, b, f);
+                else
+                {
+                    const float hz = float(b * modelSr / FFTN);
+                    const float decay = jlimit(0.15f, 1.0f, 1.0f - (hz - 11025.0f) / 9000.0f);
+                    m = top * decay;
+                }
+                spec[(size_t) 2 * b] *= m * g;
+                spec[(size_t) 2 * b + 1] *= m * g;
+            }
+            fft.performRealOnlyInverseTransform(spec.data());
+            const int start = f * HOP - FFTN / 2;
+            for (int i = 0; i < FFTN; ++i)
+            {
+                const int t = start + i;
+                if (t < 0 || t >= mLen) continue;
+                outCh[ch][(size_t) t] += spec[(size_t) i] * win[(size_t) i];
+                if (ch == 0) norm[(size_t) t] += win[(size_t) i] * win[(size_t) i];
+            }
+        }
+        for (int i = 0; i < mLen; ++i)
+            outCh[ch][(size_t) i] = finiteClamp(
+                outCh[ch][(size_t) i] / jmax(1.0e-9f, norm[(size_t) i]), -4.0f, 4.0f, 0.0f);
+    }
+    // --- back to the reference rate/length, validate before trusting ---
+    res.stereo.setSize(2, len);
+    double sq = 0; float peak = 0;
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        std::vector<float> back = (std::abs(sr - modelSr) < 0.5)
+            ? outCh[ch]
+            : resampleChannel(outCh[ch].data(), mLen, modelSr, sr, len);
+        if (int(back.size()) != len) { res.note = "Spleeter resample-back failed"; return res; }
+        for (int i = 0; i < len; ++i)
+        {
+            const float v = finiteClamp(back[(size_t) i], -4.0f, 4.0f, 0.0f);
+            res.stereo.setSample(ch, i, v);
+            sq += double(v) * v; peak = jmax(peak, std::abs(v));
+        }
+    }
+    if (! (sq > 0) || peak <= 0.0f || ! std::isfinite(peak))
+    { res.note = "Spleeter output was silent/invalid - not used"; return res; }
+    res.mono.assign((size_t) len, 0.0f);
+    for (int i = 0; i < len; ++i)
+        res.mono[(size_t) i] = 0.5f * (res.stereo.getSample(0, i) + res.stereo.getSample(1, i));
+    res.ok = true;
+    res.note = "Spleeter";
+    if (progress != nullptr) *progress = 100;
+    return res;
+#endif
+}
+
+// v23 hybrid profile: Spleeter has no separated energy above ~11 kHz,
+// so bands 26-27 (13k/16k) from a Spleeter-only profile would read air
+// as zero and fit Air/de-ess wrong. Take those two bands from the basic
+// isolate profile, level-matched in the 7-10 kHz overlap (bands 22-25),
+// shrunk 30% toward the Spleeter band-25 value (lower confidence), then
+// re-centre the whole profile. Everything else (space/crest/level/
+// range/echo/sat/cent/sib) stays Spleeter-measured.
+static void hybridAirBands(Profile& spleeterProfile, const Profile& basicProfile)
+{
+    if (! spleeterProfile.valid || ! basicProfile.valid) return;
+    double offset = 0; int n = 0;
+    for (int b = 22; b <= 25; ++b) { offset += spleeterProfile.db[b] - basicProfile.db[b]; ++n; }
+    offset /= jmax(1, n);
+    for (int b = 26; b < bands; ++b)
+    {
+        const float matched = float(basicProfile.db[b] + offset);
+        spleeterProfile.db[b] = 0.7f * matched + 0.3f * spleeterProfile.db[25];
+    }
+    double mean = 0;
+    for (int b = 0; b < bands; ++b) mean += spleeterProfile.db[b] / bands;
+    for (int b = 0; b < bands; ++b) spleeterProfile.db[b] -= float(mean);
+}
+
 // v21 reference compare helpers (pool thread only, never audio thread).
 // Loud-phrase RMS: 90th percentile of 50 ms block RMS, so sparse vocals
 // level-match on phrases, not on silence between them.
@@ -1637,6 +2151,16 @@ public:
     std::atomic<float> regionStartSec { 0 }, regionEndSec { 0 }, songDurSec { 0 }; // region select: 0/0 = full song; v20 waveform drag UI in Editor, plumbing below
     std::atomic<int> busy { 0 };
     std::atomic<bool> learning { false }, playing { false }, dirty { true };
+    std::atomic<int> isoMode { 0 };      // v23: 0 = basic isolation, 1 = Spleeter beat-remover (last successful fit)
+    std::atomic<int> isoProgress { -1 }; // v23: 0-100 while Spleeter runs, -1 = not running
+    std::atomic<bool> isoCancel { false }; // v23: Cancel button while busy==1
+    String isoNote;                      // guarded by lock; fallback reason when isoMode==0
+    // v23 in-memory separation cache (pool thread only; region refits of
+    // the same file reuse it instead of re-running the nets). Keyed by
+    // path+size+mtime, replaced by the next song, never written to disk.
+    String spleeterCacheKey;
+    AudioBuffer<float> spleeterCacheStereo;
+    std::vector<float> spleeterCacheMono;
 
     VoiceFit() : AudioProcessor(BusesProperties().withInput("In", AudioChannelSet::stereo()).withOutput("Out", AudioChannelSet::stereo()))
     {
@@ -2482,7 +3006,7 @@ public:
     void loadSong(const File& file, float regionStart = 0.0f, float regionEnd = 0.0f)
     {
         if (busy != 0) return;
-        busy = 1; stopPreview(); // v18: preview stop under playLock
+        busy = 1; isoCancel = false; isoProgress = -1; stopPreview(); // v18: preview stop under playLock
         pool.addJob([this, file, regionStart, regionEnd]
         {
             AudioFormatManager formats;
@@ -2492,6 +3016,8 @@ public:
             float delaySec = 0.25f, delayConfFit = 0.0f, delayFbFit = 0.0f, tempoBeatMs = 0.0f, tempoPeak = 0.0f; int delaySrcFit = 0; bool tempoOk = false;
             float satFit = 0, centFit = 0, sibFit = 0, clipFit = 0;
             float appliedStart = 0, appliedEnd = 0, durSec = 0; bool regionActive = false;
+            bool spleeterOk = false, spleeterCancelled = false; String spleeterNote;
+            AudioBuffer<float> spleeterStereo; // v23: stereo solo for preview/export when Spleeter ran
             if (r != nullptr && r->sampleRate >= 8000 && r->sampleRate <= 192000
                 && r->numChannels >= 1 && r->lengthInSamples > 8192)
             {
@@ -2512,8 +3038,47 @@ public:
                 }
                 else widthEst = 0.0f; // mono reference: do not keep the previous song's width
                 fftOk = fftPackingOk();
-                if (! fftOk.load()) { const ScopedLock sl(lock); error = "FFT check failed - not fitted"; busy = 0; return; } // v18: error under lock like every other write
-                auto vocal = isolate(b, r->sampleRate);
+                if (! fftOk.load()) { const ScopedLock sl(lock); error = "FFT check failed - not fitted"; busy = 0; isoProgress = -1; return; } // v18: error under lock like every other write
+                // v23: Spleeter beat-remover first (cache, else run the
+                // nets); ANY failure falls back to the v22 basic isolate
+                // and says so in the status. Basic isolate is computed
+                // either way: fallback vocal, hybrid air bands 26-27,
+                // and the key/hardness analysis path stays exactly v22.
+                const String cacheKey = file.getFullPathName() + "|"
+                    + String(file.getSize()) + "|"
+                    + String(file.getLastModificationTime().toMilliseconds()) + "|"
+                    + String(len) + "|" + String(r->sampleRate, 1);
+                std::vector<float> spleeterMono;
+                if (cacheKey == spleeterCacheKey && spleeterCacheStereo.getNumSamples() == len
+                    && int(spleeterCacheMono.size()) == len)
+                {
+                    spleeterOk = true; spleeterNote = "Spleeter (cached)";
+                    spleeterStereo.makeCopyOf(spleeterCacheStereo);
+                    spleeterMono = spleeterCacheMono;
+                }
+                else
+                {
+                    isoProgress = 0;
+                    auto sep = spleeterSeparate(b, r->sampleRate, &isoProgress, &isoCancel);
+                    isoProgress = -1;
+                    spleeterOk = sep.ok; spleeterCancelled = sep.cancelled; spleeterNote = sep.note;
+                    if (sep.ok)
+                    {
+                        spleeterStereo = std::move(sep.stereo);
+                        spleeterMono = std::move(sep.mono);
+                        spleeterCacheKey = cacheKey;
+                        spleeterCacheStereo.makeCopyOf(spleeterStereo);
+                        spleeterCacheMono = spleeterMono;
+                    }
+                    else { spleeterCacheKey = {}; spleeterCacheStereo.setSize(0, 0); spleeterCacheMono.clear(); }
+                }
+                if (spleeterCancelled)
+                {
+                    const ScopedLock sl(lock);
+                    error = "Cancelled - previous fit kept"; busy = 0; return;
+                }
+                auto vocalBasic = isolate(b, r->sampleRate);
+                auto vocal = spleeterOk ? spleeterMono : vocalBasic;
                 auto vocalAnalysis = isolate(b, r->sampleRate, true);
                 durSec = float(len / r->sampleRate);
                 const int64 regStartSamp = jmin((int64) len, (int64) (finiteClamp(regionStart, 0.0f, 240.0f, 0.0f) * r->sampleRate));
@@ -2529,12 +3094,19 @@ public:
                     // clip below already use the full song. Pool thread only.
                     p = analyse(vocal.data() + regStartSamp, int(regEndSamp - regStartSamp), r->sampleRate,
                                 nullptr, nullptr, &satFit, &centFit, &sibFit);
+                    if (spleeterOk) // v23 hybrid air bands from the basic isolate, same region
+                        hybridAirBands(p, analyse(vocalBasic.data() + regStartSamp,
+                                                  int(regEndSamp - regStartSamp), r->sampleRate));
                     Profile echoOnly = analyse(vocal.data(), len, r->sampleRate,
                                                &delaySec, &delayConfFit, nullptr, nullptr, nullptr, &delayFbFit, &delaySrcFit);
                     (void) echoOnly;
                 }
                 else
+                {
                     p = analyse(vocal.data(), len, r->sampleRate, &delaySec, &delayConfFit, &satFit, &centFit, &sibFit, &delayFbFit, &delaySrcFit);
+                    if (spleeterOk) // v23 hybrid air bands from the basic isolate
+                        hybridAirBands(p, analyse(vocalBasic.data(), len, r->sampleRate));
+                }
                 tempoOk = estimateTempo(b, r->sampleRate, tempoBeatMs, tempoPeak); // full mix, not isolate
                 if (delayConfFit == 0.0f && tempoOk && tempoPeak >= 0.35f)
                 {
@@ -2550,16 +3122,35 @@ public:
                       for (int i = 0; i < len; i += 2) { ++totN; if (std::abs(b.getSample(c, i)) >= 0.999f) ++clipN; }
                   clipFit = totN > 0 ? float(double(clipN) / double(totN)) : 0.0f; }
                 k = findKey(b, r->sampleRate, vocalAnalysis);
-                v.setSize(1, len); v.copyFrom(0, 0, vocal.data(), len);
+                if (spleeterOk && spleeterStereo.getNumSamples() == len)
+                    v.makeCopyOf(spleeterStereo); // v23: stereo Spleeter solo (preset width kept)
+                else { v.setSize(1, len); v.copyFrom(0, 0, vocal.data(), len); }
                 { // v21 compare: dry-ish reference + loud RMS per hear mode (pool thread)
-                    auto dry = deprocessRef(vocal, r->sampleRate);
-                    vd.setSize(1, len); vd.copyFrom(0, 0, dry.data(), len);
+                    std::vector<float> dryMono;
+                    if (v.getNumChannels() > 1) // v23: dry-ish per channel from the Spleeter solo
+                    {
+                        vd.setSize(2, len);
+                        dryMono.assign((size_t) len, 0.0f);
+                        for (int c = 0; c < 2; ++c)
+                        {
+                            std::vector<float> ch((size_t) len);
+                            for (int i = 0; i < len; ++i) ch[(size_t) i] = v.getSample(c, i);
+                            auto dryCh = deprocessRef(ch, r->sampleRate);
+                            vd.copyFrom(c, 0, dryCh.data(), len);
+                            for (int i = 0; i < len; ++i) dryMono[(size_t) i] += 0.5f * dryCh[(size_t) i];
+                        }
+                    }
+                    else
+                    {
+                        dryMono = deprocessRef(vocal, r->sampleRate);
+                        vd.setSize(1, len); vd.copyFrom(0, 0, dryMono.data(), len);
+                    }
                     std::vector<float> mid((size_t) len);
                     for (int i = 0; i < len; ++i)
                         mid[(size_t) i] = b.getNumChannels() > 1 ? 0.5f * (b.getSample(0, i) + b.getSample(1, i)) : b.getSample(0, i);
                     loudRms[0] = loudRmsOf(mid.data(), len, r->sampleRate);
                     loudRms[1] = loudRmsOf(vocal.data(), len, r->sampleRate);
-                    loudRms[2] = loudRmsOf(dry.data(), len, r->sampleRate);
+                    loudRms[2] = loudRmsOf(dryMono.data(), len, r->sampleRate);
                 }
             }
             {
@@ -2573,13 +3164,14 @@ public:
                     fitKey = k.key; newKey = -1; fitKeyPublic = k.key; fitKeyAtomic = k.key; // song key display-only until Use song key is pressed
                     fitKey2 = k.second; halvesAgree = k.halvesAgree; conf = k.conf; cents = k.cents; hardness = k.hardness; spaceEst = p.space; delayEst = delaySec; delayConf = delayConfFit; delayFb = delayFbFit; delaySrc = delaySrcFit; tempoMs = (tempoOk && tempoPeak >= 0.35f) ? tempoBeatMs : 0.0f;
                     refSat = satFit; refCent = centFit; refSib = sibFit; refClip = clipFit; suggest = true; dirty = true;
+                    isoMode = spleeterOk ? 1 : 0; isoNote = spleeterNote; // v23 honest isolation label
                     songFile = file; regionStartSec = appliedStart; regionEndSec = appliedEnd; songDurSec = durSec;
                 }
                 else error = regionActive ? "Region too quiet or short - previous fit kept"
                                            : "Couldn't read enough vocal from that file";
             }
             if (p.valid) { const SpinLock::ScopedLockType s(playLock); std::swap(song, b); std::swap(iso, v); std::swap(isoDry, vd); for (int i = 0; i < 3; ++i) refLoudRms[i] = loudRms[i]; songRate = r->sampleRate; playPos = 0; previewGainSm = 0.7f; } // v21 compare buffers swap with the fit
-            busy = 0;
+            isoProgress = -1; busy = 0;
         });
     }
     // Region refit entry point for the v20 waveform drag:
@@ -2595,6 +3187,7 @@ public:
     }
     void togglePlay()
     {
+        if (busy == 1) { isoCancel = true; return; } // v23: Play ref button is Cancel while pulling the vocal out
         const SpinLock::ScopedLockType s(playLock);
         if (song.getNumSamples() > 0) { playPos = 0; playing = ! playing; }
     }
@@ -2671,8 +3264,9 @@ public:
         f.replaceWithData(m.getData(), m.getSize());
     }
     // v22: export the isolated reference vocal to a WAV file. dry=false is
-    // the vocal solo as printed in the reference (its preset ON, basic
-    // isolation, some beat leaks); dry=true is the approximate dry-ish
+    // the vocal solo as printed in the reference (its preset ON; v23
+    // Spleeter beat-remover stereo when it ran, else basic isolation with
+    // some beat leak); dry=true is the approximate dry-ish
     // de-processed version (baked reverb/tune cannot truly be removed).
     // Copies under playLock, writes on the pool thread. False = no fit yet.
     bool exportRefVocal(const File& f, bool dry)
@@ -2915,6 +3509,8 @@ public:
         // v18 P0: a loaded state must not keep previewing the previous song
         // under the loaded song's name.
         { const SpinLock::ScopedLockType pl(playLock); playing = false; song.setSize(0, 0); iso.setSize(0, 0); isoDry.setSize(0, 0); wave.clear(); } // v21: dry-ish buffer clears with the preview
+        isoMode = 0; isoNote = {}; // v23: loaded state has no live isolation; refit to run Spleeter
+        if (busy == 0) { spleeterCacheKey = {}; spleeterCacheStereo.setSize(0, 0); spleeterCacheMono.clear(); }
         }
         rebuild(); // v18 P0: synchronous -- first block after load must not run the previous fit's EQ/comp
     }
@@ -3513,7 +4109,7 @@ public:
         list.setTitle(list.getTooltip());
         for (int i = 0; i < 9; ++i) if (i != 5) { knobs[i].setWantsKeyboardFocus(true); knobs[i].setExplicitFocusOrder(focusOrder++); }
         source.onClick = [this] { p.refHear = (p.refHear.load() + 1) % 3; }; // v21 cycle Song / Vocal solo / Vocal dry-ish
-        source.setTooltip("What Play ref plays: the reference Song, its Vocal solo (basic isolation, some beat leaks), or Vocal dry-ish (tails/brightness reduced - baked reverb/tune cannot truly be removed). Level-matched to your fitted vocal; stop Play ref to hear yours. A/B Bypass = your dry vocal.");
+        source.setTooltip("What Play ref plays: the reference Song, its Vocal solo (Spleeter beat-remover when the model is installed, else basic isolation - status line says which), or Vocal dry-ish (tails/brightness reduced - baked reverb/tune cannot truly be removed). Level-matched to your fitted vocal; stop Play ref to hear yours. A/B Bypass = your dry vocal.");
         flip.onClick = [this] { p.flipKey(); };
         reset.onClick = [this] { p.resetToFit(); };
         list.setTextWhenNothingSelected("Choose a preset");
@@ -3597,7 +4193,7 @@ public:
         undoBtn.setTooltip("Put the knobs/trims back to before the last fit or Reset. Beat key is never touched; the fitted profile stays.");
         undoBtn.onClick = [this] { p.undoFitKnobs(); };
         exportSoloBtn.setButtonText("Export ref vocal solo");
-        exportSoloBtn.setTooltip("Save the isolated reference vocal (its preset ON, as printed; basic isolation, some beat leaks) as a WAV file.");
+        exportSoloBtn.setTooltip("Save the isolated reference vocal (its preset ON, as printed; Spleeter beat-remover when it ran, else basic isolation) as a WAV file.");
         exportSoloBtn.onClick = [this] { choose("*.wav", true, [this](File f) { p.exportRefVocal(f.withFileExtension("wav"), false); }); };
         exportDryBtn.setButtonText("Export ref vocal dry-ish");
         exportDryBtn.setTooltip("Save the approximate dry-ish reference vocal (tails/brightness reduced; baked reverb/tune cannot truly be removed) as a WAV file.");
@@ -3989,7 +4585,10 @@ private:
             // line shortened and shows the ACTUAL panel values.
             const String warn = String(p.fftOk.load() ? "" : "FFT CHECK FAILED  |  ")
                               + (p.eqFallback.load() ? "EQ FALLBACK (flat) - refit  |  " : "");
-            status.setText(warn + (p.busy == 1 ? "Pulling out the vocal" : p.busy == 2 ? "Fitting to your voice"
+            status.setText(warn + (p.busy == 1 ? (p.isoProgress.load() >= 0
+                                        ? "Pulling out the vocal (Spleeter) " + String(p.isoProgress.load()) + "% - Play ref button cancels"
+                                        : "Pulling out the vocal")
+                           : p.busy == 2 ? "Fitting to your voice"
                            : p.learning ? "Waiting for your voice: sing dry, then press Stop"
                            : p.error.isNotEmpty() ? p.error : ! p.ref.valid ? "Open or drop a song"
                            : ! p.mine.valid ? "Waiting for your voice: press Learn"
@@ -4004,11 +4603,12 @@ private:
                               + " | hard " + String(roundToInt(p.hardness.load() * 100)) + "%"
                               + " | echo " + String(roundToInt(p.delayEst.load() * 1000.0f)) + "ms "
                               + (p.delaySrc.load() == 3 ? "tempo guess"
-                                 : p.delaySrc.load() >= 1 ? "measured" : "no echo found")), dontSendNotification);
+                                 : p.delaySrc.load() >= 1 ? "measured" : "no echo found")
+                              + (p.isoMode.load() == 1 ? " | iso Spleeter" : " | iso basic")), dontSendNotification);
             // v20: fitted estimates on the status tooltip (no layout
             // change) so a fit can be logged for acceptance --knobs-json
             // and divergence between references can be checked, not guessed.
-            status.setTooltip("Fitted estimates (refit to land v22 ranges): space "
+            status.setTooltip("Fitted estimates (refit to land v23 ranges): space "
                 + String(p.spaceEst.load(), 2) + " widthEst " + String(p.widthEst.load(), 2)
                 + " brightGap " + String(p.brightGap.load(), 1) + " dB"
                 + " | knobs reverb " + String(p.reverbAmt->get(), 2)
@@ -4063,10 +4663,12 @@ private:
                       + "\nEstimates: space " + String(p.spaceEst.load(), 2) + " width " + String(p.widthEst.load(), 2)
                       + " brightGap " + String(p.brightGap.load(), 1) + " dB"
                       + " formant " + String(roundToInt(p.formant->get())) + " drive " + String(p.driveAmt->get(), 2)
-                      + "\nIsolation: basic (some beat leaks; Spleeter not bundled). Dry-ish = approximate, baked fx cannot truly be removed.",
+                      + (p.isoMode.load() == 1
+                            ? "\nIsolation: Spleeter beat-remover. Dry-ish = approximate, baked fx cannot truly be removed."
+                            : "\nIsolation: basic (some beat leaks)" + (p.isoNote.isNotEmpty() ? " - " + p.isoNote : String()) + ". Dry-ish = approximate, baked fx cannot truly be removed."),
                     dontSendNotification);
         }
-        play.setButtonText(p.playing ? "Stop ref" : "Play ref"); // v21: preview is the A/B reference side
+        play.setButtonText(p.busy == 1 ? "Cancel" : p.playing ? "Stop ref" : "Play ref"); // v21 preview A/B; v23 Cancel while fitting
         tune.setButtonText("Tuning"); tune.setVisible(false);
         // paint() only draws static song/voice graphics: repaint on transitions
         // (busy/playing/tab), not 10x/sec forever.
