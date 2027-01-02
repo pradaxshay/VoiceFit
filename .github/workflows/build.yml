@@ -29,7 +29,7 @@ jobs:
           Invoke-WebRequest "https://github.com/microsoft/onnxruntime/releases/download/v$ort/onnxruntime-win-x64-$ort.zip" -OutFile ort.zip
           Expand-Archive ort.zip -DestinationPath ort
           $root = Get-ChildItem ort -Directory | Select-Object -First 1
-          Copy-Item "$($root.FullName)\include\onnxruntime_c_api.h" .
+          Copy-Item "$($root.FullName)\include\*.h" .
           New-Item -ItemType Directory -Force spleeter-bundle | Out-Null
           Copy-Item "$($root.FullName)\lib\onnxruntime.dll" spleeter-bundle\
           if (Test-Path "$($root.FullName)\LICENSE") { Copy-Item "$($root.FullName)\LICENSE" spleeter-bundle\LICENSE-ONNXRuntime-MIT.txt }
