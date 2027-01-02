@@ -3,6 +3,38 @@
 #include <cstdio> // v20: snprintf in region-drag label helper
 using namespace juce;
 
+// v22 (offline, NOT built/installed/heard): Shayan on v21: getting better,
+// keep working. Honest v21 fails: Nettspend/Function knobs barely diverged
+// (only Distortion/Width; space pinned 1.23 both, Air capped 0.55 both),
+// gap band shares high, spread mostly under target, fitted stem TP +0.58,
+// no reference-solo export route, formant/drive estimators distrusted.
+// Sim first (v22-sim.py/sim2, real refs through a numpy port of the isolate;
+// space_old reproduced 1.231 both): (1) Space = median tail LEVEL at
+// +12/+24 frames after phrase offsets (Nett -5.7/-6.0 dB, Func -4.2/-4.0),
+// not saturated time-to--12dB: space ~0.94 vs ~1.14, so Reverb/Delay/room/
+// predelay/comp-release/doubler finally diverge. Density can contaminate
+// tail level (next phrase reads as tail) -- median over offsets, labelled
+// estimate. (2) Air fit slope 0.048->0.034 cap 0.52 (brightGap ~14 capped
+// both at 0.55 in v21; now ~0.49 vs ~0.47) with DSP air gain x1.13 so the
+// fitted operating point (loud air PASS 1.01-1.27%) does not move.
+// (3) Formant centroid detrended (log-power vs log-freq line removed):
+// synthetic tilt +-3 dB/oct moved old centroid 782<->922, detrended
+// 855<->862; exponent 1.20, clamp 88-112 (was 0.80, 78-122 tone-chasing).
+// (4) Drive: flatness weight 0.80->0.35 (follows tone, Claude), crest
+// slope /20->/13 so crest difference separates Distortion more.
+// (5) Gaps/spread: expander coeff/cap up, close smoothing 130->70 ms
+// (Claude lever), gap presence duck 0.70->0.95, gap HF cut coeff up.
+// Delta sim on v21 stems: p10 -1.8 dB, spread +1.8, loud presence held;
+// gap band SHARES barely move (level paradox) -- absolute gap level is
+// the win, shares may still fail provisional targets. (6) Stem TP:
+// limiter ceiling -2.0->-2.9 dBFS + loud-only rider makeup, so stem TP
+// ~+0.58 -> ~-0.3 after downstream fader without burying loud phrases
+// (sim ceil-3.0/makeup0.5: p95 -0.42, peak stem -0.42). (7) Export ref
+// vocal: two real buttons in More panel write the isolated reference
+// vocal (preset-on, as printed) and dry-ish WAVs. No new params: state
+// magic 0x56460012 unchanged, v21 states/presets load exactly, top text
+// exact, manual beat key never overwritten, both tuning modes kept.
+//
 // v21 (offline, NOT built/installed/heard): Shayan on v20: getting better,
 // keep improving, add more functions/buttons that help. (1) Presence/air
 // pulled back partway: v20 loud presence 8.38-9.34% / air 1.98-2.06% vs
@@ -233,6 +265,38 @@ static void sanitizeProfile(Profile& p)
     p.crest = finiteClamp(p.crest, 3.0f, 30.0f, 16.0f);
     bool anyBand = false; for (auto v : p.db) anyBand = anyBand || std::abs(v) > 0.01f;
     p.valid = p.valid && anyBand; // v15: corrupt zero profile must not claim a fit
+}
+
+// v22 detrended formant centroid from a fitted profile: remove the
+// best-fit line of profile dB vs log2(hz) over 300 Hz-3 kHz, then power
+// centroid of the residual (floored -6 dB). Plain centroid mostly measures
+// tone tilt (Claude: +-3 dB/oct tilt drove the old fit to both clamps; sim
+// detrended moved <1%). Computed from the profile itself so a state saved
+// by an older version recomputes like-for-like -- no relearn needed.
+static float detrendedCentroid(const Profile& p)
+{
+    double sx = 0, sy = 0, sxx = 0, sxy = 0; int cn = 0;
+    for (int b = 0; b < bands; ++b)
+    {
+        const float hz = bandHz(b);
+        if (hz >= 300.0f && hz < 3000.0f)
+        { const double x = std::log2(hz / 1000.0); sx += x; sy += p.db[b]; sxx += x * x; sxy += x * p.db[b]; ++cn; }
+    }
+    if (cn <= 2) return 0.0f;
+    const double slope = (cn * sxy - sx * sy) / jmax(1.0e-9, cn * sxx - sx * sx);
+    const double icept = (sy - slope * sx) / cn;
+    double cw = 0, cs = 0;
+    for (int b = 0; b < bands; ++b)
+    {
+        const float hz = bandHz(b);
+        if (hz >= 300.0f && hz < 3000.0f)
+        {
+            const double resid = jmax(-6.0, double(p.db[b]) - (icept + slope * std::log2(hz / 1000.0)));
+            const double rw = std::pow(10.0, resid / 10.0);
+            cw += rw; cs += rw * hz;
+        }
+    }
+    return cw > 0 ? float(cs / cw) : 0.0f;
 }
 
 // Percentile with linear interpolation (numpy default), for the tail-bump
@@ -616,7 +680,7 @@ static Profile analyse(const float* x, int len, double sr, float* delayOut = nul
     // "Space" from phrase-offset decay: after a loud frame, how many ~23ms frames until the
     // level has fallen 12 dB. Slow fall = wet/long tail. Median over offsets, robust to drums.
     {
-        std::vector<float> decays;
+        std::vector<float> decays, tail12, tail24;
         for (size_t i = 2; i + 36 < seq.size(); ++i) // v21: 36-frame window (~830 ms); 24 pinned both refs at the cap
         {
             if (seq[i] < -32 || seq[i] < seq[i - 1] || seq[i] < seq[i + 1]) continue; // local peak, loud
@@ -624,13 +688,25 @@ static Profile analyse(const float* x, int len, double sr, float* delayOut = nul
             int t = 36;
             for (int j = 1; j <= 36; ++j) if (seq[i + (size_t) j] < seq[i] - 12) { t = j; break; }
             decays.push_back(float(t));
+            tail12.push_back(seq[i + 12] - seq[i]); // v22: tail level ~280 ms after offset
+            tail24.push_back(seq[i + 24] - seq[i]); // v22: tail level ~560 ms after offset
             i += 12;
         }
         if (decays.size() >= 3)
         {
-            std::sort(decays.begin(), decays.end());
-            float med = decays[decays.size() / 2]; // frames to -12 dB: ~4 dry, ~18 wet
-            p.space = jlimit(0.0f, 1.25f, (med - 4.0f) / 26.0f); // v21: med 18->0.54, 24->0.77, 30->1.0, 36->1.23; consumers recalibrated, refit required
+            // v22: time-to--12dB saturated at the 36-frame cap for BOTH
+            // references (space 1.23/1.23 in v21, zero divergence). Median
+            // tail LEVEL at fixed lags does not saturate: sim on the real
+            // isolates Nettspend -5.7/-6.0 dB, Function -4.2/-4.0 dB at
+            // +12/+24 frames -> space ~0.94 vs ~1.14 on the same consumer
+            // scale. Phrase density can contaminate (next phrase reads as
+            // tail); median over hundreds of offsets is the guard, and it
+            // stays a labelled estimate.
+            std::sort(tail12.begin(), tail12.end());
+            std::sort(tail24.begin(), tail24.end());
+            const float t12 = tail12[tail12.size() / 2], t24 = tail24[tail24.size() / 2];
+            p.space = jlimit(0.0f, 1.25f, 0.35f * jlimit(0.0f, 1.25f, (t12 + 16.0f) / 10.0f)
+                                         + 0.65f * jlimit(0.0f, 1.25f, (t24 + 14.0f) / 9.0f));
         }
         else
         {
@@ -711,16 +787,15 @@ static Profile analyse(const float* x, int len, double sr, float* delayOut = nul
     {
         if (centOut != nullptr || sibOut != nullptr)
         {
-            double cw = 0, cs = 0, sibPow = 0, totPow = 0;
+            double sibPow = 0, totPow = 0;
             for (int b = 0; b < bands; ++b)
             {
                 const float hz = bandHz(b);
                 const double pw = std::pow(10.0, p.db[b] / 10.0);
                 totPow += pw;
-                if (hz >= 300.0f && hz < 3000.0f) { cw += pw; cs += pw * hz; }
                 if (hz >= 5000.0f && hz < 10000.0f) sibPow += pw;
             }
-            if (centOut != nullptr) *centOut = cw > 0 ? float(cs / cw) : 0.0f;
+            if (centOut != nullptr) *centOut = detrendedCentroid(p); // v22 tilt-removed envelope centroid
             if (sibOut != nullptr) *sibOut = totPow > 0 ? float(sibPow / totPow) : 0.0f;
         }
         if (satOut != nullptr)
@@ -1451,7 +1526,7 @@ struct Limiter
     // so the vocal does not get quieter. Gain AFTER VoiceFit (insert fader,
     // master, render normalise) can still push a stem over 0 dBTP -- no
     // in-plugin ceiling can fix downstream gain; keep VoiceFit last.
-    float ceil = 0.794f, rel = 0.0003f, follow = 1, lastGain = 1; // v17: -2.0 dBFS (v16 stem TP +0.79 = ceiling + ~+2.6 downstream fader; extra 0.15 dB peak margin, loudness untouched)
+    float ceil = 0.716f, rel = 0.0003f, follow = 1, lastGain = 1; // v22: -2.9 dBFS (v21 stem TP +0.58 = -2.0 ceiling + ~+2.6 downstream fader; -2.9 lands stem ~-0.3, loud rider makeup below holds loud phrases so the voice is not buried)
     float clampPeak = 1.0f; // v18: max pre-clamp excess ratio since last meter read (audio thread only)
     void reset() // v18: no-alloc clear for transport restart (prepare() would realloc)
     {
@@ -1911,7 +1986,7 @@ public:
         // was -32 dB, reverb wet/dry <= -20 dB and Haas side 0.016 -- three
         // knobs doing almost nothing at the default (analysis s.5).
         const float fxAmt = 0.4f + 0.6f * amt;
-        const float airEff = smAir * (0.45f + 0.55f * amt); // v20: less Amount tax at 0.40 (0.61->0.67); Air stays Amount-coupled, it is tone not space
+        const float airEff = smAir * (0.45f + 0.55f * amt) * 1.13f; // v22: x1.13 compensates the uncapped Air fit slope (fitted knob ~0.49 now vs 0.55 cap) so loud air stays at the v21 PASS operating point; Air stays Amount-coupled, it is tone not space
         const float coef = 1.0f - std::exp(-MathConstants<float>::twoPi * 5500.0f / float(sr));
         const float deessFloor = 0.35f * jlimit(0.0f, 1.0f, (airEff - 0.10f) / 0.20f);
         const float deessAmt = jmax(smDeess, deessFloor) * (0.6f + 0.4f * amt);
@@ -2222,10 +2297,10 @@ public:
             const float gapSmooth = gapT * gapT * (3.0f - 2.0f * gapT);
             {
                 const float modeDyn = md == 1 ? 0.7f : md == 2 ? 0.55f : 1.0f;
-                const float riderDb = 2.3f * 0.64f * dynScale * jlimit(0.0f, 1.0f, (relDb + 9.0f) / 7.0f); // v20: loud rider +0.45 dB at Amount>=0.40, paid for by static auto-level -0.45 dB (p95 held in sim, gaps sink)
-                const float expDb = jmax(-13.0f * modeDyn * dynScale * gapAmt, -22.0f * 0.64f * dynScale * modeDyn * gapAmt * gapSmooth); // v21: eff. coeff 12.5->14.1, cap -13 Lead at cleanup 50 (x0.7 at 0, x1.3 at 100); knee -8..-18, 130 ms close smoothing and lookahead unchanged so endings fade
+                const float riderDb = 2.9f * 0.64f * dynScale * jlimit(0.0f, 1.0f, (relDb + 9.0f) / 7.0f); // v22: loud-only rider up ~+0.4 dB to pay for the -2.9 ceiling (TP fix) without raising gaps; loud phrases held, p95 not buried
+                const float expDb = jmax(-15.0f * modeDyn * dynScale * gapAmt, -26.0f * 0.64f * dynScale * modeDyn * gapAmt * gapSmooth); // v22: eff. coeff 14.1->16.6, cap -13->-15 Lead at cleanup 50 (delta sim p10 -1.8 dB, spread +1.8); knee -8..-18 and lookahead unchanged, Gap Cleanup trim still scales it
                 const float targetGain = Decibels::decibelsToGain(riderDb + expDb);
-                const float rk = 1.0f - std::exp(-1.0f / float(sr * (targetGain > riderGain ? 0.04 : 0.13))); // v18: slower close smoothing guards quiet endings
+                const float rk = 1.0f - std::exp(-1.0f / float(sr * (targetGain > riderGain ? 0.04 : 0.07))); // v22: close 130->70 ms (Claude lever; his synthetic gap p10 -1.9 dB, chop risk modest) -- lookahead+hold still protect endings, ear-check tails
                 riderGain += rk * (targetGain - riderGain);
             }
             // v19 loud gate (sim: clamp((rel+7)/6), 20 ms smoothing so the
@@ -2303,7 +2378,7 @@ public:
                 brakeHf += 2.6f * std::abs(presLp2[c]); brakeBroad += std::abs(v); // pre-lift taps; 2.6x restores the 1-pole brake ratio range (2-pole band RMS -18.6 vs -11.3 dB)
                 const float modeDyn2 = md == 1 ? 0.7f : md == 2 ? 0.55f : 1.0f;
                 v += toneGate * copyScale * brightScale * (0.48f * presBrake * presLp2[c] - 0.30f * shLp2[c])
-                   - 0.70f * gapAmt * gapT * dynScale * modeDyn2 * copyScale * presLp2[c] + dblOut[c]; // v21: presence lift coeff 0.72->0.48 (with soft brightScale ~0.46x v20 increment, midway v19<->v20); gap presence duck deeper x Gap Cleanup
+                   - 0.95f * gapAmt * gapT * dynScale * modeDyn2 * copyScale * presLp2[c] + dblOut[c]; // v22: gap presence duck 0.70->0.95 (gap presence share 15.8-18.5% in v21; loud lift coeff 0.48 unchanged so loud presence PASS holds)
                 airLow[c] += airCoef * (v - airLow[c]);
                 airBand[c] += airLpCoef * ((v - airLow[c]) - airBand[c]);
                 airBand2[c] += airLp2Coef * (airBand[c] - airBand2[c]); // v16 2-pole air band
@@ -2329,9 +2404,9 @@ public:
             // tails darken and sink without the expander having to chop
             // word bodies to get p10 down. v18: Amount-proportional via
             // dynScale (same 0.256 depth at Amount 0.40 as v17, 0 at 0).
-            const float guardCut = jlimit(0.0f, 0.80f, // v21: cap up so Gap Cleanup 100 can actually reach deeper tail cut
+            const float guardCut = jlimit(0.0f, 0.88f, // v22: cap up so Gap Cleanup 100 can actually reach deeper tail cut
                 jlimit(0.0f, 0.60f, jlimit(0.0f, 0.7f, (sibPost - guardThr) * 6.0f) * guardAmt)
-                + 0.68f * 0.64f * dynScale * gapAmt * gapSmooth); // v21: gap HF tail cut 0.435 effective at cleanup 50 (x Gap Cleanup)
+                + 0.85f * 0.64f * dynScale * gapAmt * gapSmooth); // v22: gap HF tail cut 0.435->0.544 effective at cleanup 50 (gap air/fizz shares high in v21; x Gap Cleanup)
             for (int c = 0; c < chans; ++c)
             {
                 w[c] -= guardCut * (w[c] - postLow[c]); // post-Air HF guard, wet path only
@@ -2595,6 +2670,30 @@ public:
         getStateInformation(m);
         f.replaceWithData(m.getData(), m.getSize());
     }
+    // v22: export the isolated reference vocal to a WAV file. dry=false is
+    // the vocal solo as printed in the reference (its preset ON, basic
+    // isolation, some beat leaks); dry=true is the approximate dry-ish
+    // de-processed version (baked reverb/tune cannot truly be removed).
+    // Copies under playLock, writes on the pool thread. False = no fit yet.
+    bool exportRefVocal(const File& f, bool dry)
+    {
+        AudioBuffer<float> copy; double rate = 44100;
+        { const SpinLock::ScopedLockType pl(playLock);
+          const AudioBuffer<float>& src = dry ? isoDry : iso;
+          if (src.getNumSamples() <= 0) return false;
+          copy.makeCopyOf(src); rate = songRate; }
+        pool.addJob([copy, rate, f]
+        {
+            WavAudioFormat wav;
+            if (f.existsAsFile()) f.deleteFile(); // Claude v22: JUCE opens at file end, truncate() alone appends after old audio on overwrite
+            std::unique_ptr<FileOutputStream> os(f.createOutputStream());
+            if (os == nullptr) return;
+            std::unique_ptr<AudioFormatWriter> w(wav.createWriterFor(os.get(), rate, (unsigned int) jmax(1, copy.getNumChannels()), 24, {}, 0));
+            if (w != nullptr) { os.release(); w->writeFromAudioSampleBuffer(copy, 0, copy.getNumSamples()); } // writer owns stream; on failure os frees it (Claude v22 leak fix)
+        });
+        return true;
+    }
+    bool hasRefVocal() { const SpinLock::ScopedLockType pl(playLock); return iso.getNumSamples() > 0; }
     float suggestedStrength() const
     {
         // Analysis s.6: 0.55+0.45*hardness left 22% of every error uncorrected at
@@ -2628,7 +2727,7 @@ public:
     // Harshness budget (analysis s.2/s.8): v9 still measured 3-7 kHz hot and
     // 7-16 kHz hot vs the vocal estimate, so Air is a small remainder only:
     // cap 0.25, gentler formula. The post-Air HF guard is the other half.
-    float fitAirLocked() const { const float g = brightnessGapLocked(); return g <= 0.0f ? 0.0f : jlimit(0.0f, 0.55f, 0.048f * g); } // v21: slope/cap down (both refs sat at the 0.68 cap in v20 UI and air overshot); gap differences now pass through below the cap
+    float fitAirLocked() const { const float g = brightnessGapLocked(); return g <= 0.0f ? 0.0f : jlimit(0.0f, 0.52f, 0.055f * g - 0.30f) /* v22+Claude steeper threshold map ~0.49 vs ~0.46 */; } // v22: brightGap measured ~14.3/13.9, so v21 slope still capped both fits at Air 0.55; 0.034 lands ~0.49 vs ~0.47 (divergence passes, DSP x1.13 holds loud air)
     // One coherent set of fit defaults, used by BOTH a fresh fit and Reset to fit so they
     // can never diverge again (v7 reset Air to 0 / De-ess 0.5 regardless of the song).
     // Estimates are capped for on-top use over the intact usual chain, but in
@@ -2650,8 +2749,10 @@ public:
           // clamped 85-115, neutral when either estimate is missing. Built-in
           // grain scale uses it; Pro 11 panel shows it as a suggestion only.
             float formFit = 100.0f;
-            if (refCent.load() > 100.0f && mineCent.load() > 100.0f)
-                formFit = jlimit(78.0f, 122.0f, 100.0f * std::pow(refCent.load() / mineCent.load(), 0.80f)); // v21: wider formant slope/range so centroid differences diverge more
+            const float refC = ref.valid ? detrendedCentroid(ref) : 0.0f;   // v22: recompute from profiles so old states are like-for-like
+            const float mineC = mine.valid ? detrendedCentroid(mine) : 0.0f;
+            if (refC > 100.0f && mineC > 100.0f)
+                formFit = jlimit(90.0f, 110.0f, 100.0f * std::pow(refC / mineC, 0.65f)) /* Claude v22: 1.20 clamps both if his centroid <=984Hz */; // v22: detrended centroid, steeper exponent on a cleaner estimate, tighter clamp so a contaminated envelope cannot chipmunk him
             set(formant, formFit);
         }
         set(flexTune, 0.0f); set(humanize, 0.0f); set(vibrato, 0.0f);
@@ -2665,7 +2766,7 @@ public:
         // Brighter fit = more sibilance risk = more de-ess (v9 did the opposite).
         // Floor stays real so fitted Air can never run unguarded.
         { const float sibDelta = (refSib.load() > 0.0f && mineSib.load() > 0.0f) ? refSib.load() - mineSib.load() : 0.0f; // missing estimate = neutral, not a delta vs 0
-          set(deess, jlimit(0.45f, 0.80f, 0.50f - 3.5f * sibDelta + 0.45f * airFit)); } // v21: steeper sibilance slope + air term carries brightGap divergence (both refs read 0.78 in v20); floor 0.45, cap 0.80
+          set(deess, jlimit(0.45f, 0.80f, 0.43f - 3.5f * sibDelta + 0.65f * airFit)); } // v22: base/air rebalanced for the uncapped Air knob (same ~0.75 operating point, air difference now separates De-ess a little); floor 0.45, cap 0.80
         set(strength, suggestedStrength());
         set(retuneSpeed, float(suggestedRetune())); // panel + Built-in retune follow the reference hardness
         // Delay amount follows echo evidence (delayConf) and space, in an
@@ -2673,21 +2774,21 @@ public:
         // v13: delay amount follows echo EVIDENCE. The old 0.08 floor invented
         // audible delay on references with no echo at all; with no evidence it
         // now fits near-dry, with strong evidence up to the same 0.22 cap.
-        set(delayAmt, jlimit(0.01f, 0.16f, 0.005f + 0.045f * spaceEst.load() + 0.14f * delayConf.load())); // v21: echo-confidence slope up (measured conf 0.31 vs 0.16 alone separates Delay by ~0.021), space on unclamped scale
-        set(width, jlimit(0.06f, 0.32f, 0.06f + 0.36f * widthEst.load())); // v21: wider fitted Width slope so widthEst differences separate more; refit/Reset to land
+        set(delayAmt, jlimit(0.01f, 0.16f, 0.005f + 0.055f * spaceEst.load() + 0.14f * delayConf.load())); // v22: space slope up on the unsaturated tail-level space (tempo-guess echo adds no level, per Claude; space difference separates Delay)
+        set(width, jlimit(0.06f, 0.34f, 0.06f + 0.42f * widthEst.load())); // v22: Width slope up (widthEst 0.19 vs 0.27 -> Width ~0.14 vs ~0.17); side/mid target -18..-14 still the guard
         if (ref.valid)
         {
-            set(reverbAmt, jlimit(0.03f, 0.17f, 0.03f + 0.115f * ref.space)); // v21: space 0.54->0.092, 0.77->0.119, 1.23->0.171 cap; both refs sat at the cap in v20, extended space window separates them; parallel send, dry stays 1.0
+            set(reverbAmt, jlimit(0.03f, 0.17f, 0.03f + 0.115f * ref.space)); // v22: tail-level space ~0.94 vs ~1.14 -> Reverb ~0.14 vs ~0.16 (v21 both capped 0.17); parallel send, dry stays 1.0
             // Crest is a weak distortion proxy (a loud mastered beat leaks in and
             // lowers it), so the drive estimate is bounded tighter than v8.
             { // v19 drive estimate (audit miss 4): saturation flatness delta vs his
               // voice + crest term discounted by reference master clipping, so a
               // clipped master (Function) no longer maxes drive and a dynamic
               // saturated vocal (Nettspend) no longer reads zero.
-                const float crestDrive = jlimit(0.0f, 0.22f, (13.0f - ref.crest) / 20.0f)
+                const float crestDrive = jlimit(0.0f, 0.28f, (13.0f - ref.crest) / 13.0f)
                                          * (1.0f - jlimit(0.0f, 0.7f, refClip.load() * 8.0f));
                 const float satDrive = (refSat.load() > 0.0f && mineSat.load() > 0.0f) ? jmax(0.0f, refSat.load() - mineSat.load()) : 0.0f; // v19 hardening: missing voice estimate must not read as a clean voice
-                set(driveAmt, jlimit(0.0f, 0.42f, 0.02f + 0.80f * satDrive + 0.55f * crestDrive)); // v20: lower floor + steeper slope + higher cap so clean vs distorted refs diverge both ways
+                set(driveAmt, jlimit(0.0f, 0.42f, 0.02f + 0.35f * satDrive + 0.55f * crestDrive)); // v22: flatness follows tone more than saturation (Claude), weight 0.80->0.35; crest slope /20->/13 carries divergence (sim crest 10.3 vs 9.3)
             }
         }
     }
@@ -3345,7 +3446,7 @@ public:
         for (Component* c : std::initializer_list<Component*> { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load,
                                                                &tune, &bypass, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &status, &info, &source, &flip, &reset, &modeBox, &tuneModeBox, &list, &vocalVol, &vocalVolLabel, &beatKeyLabel,
                                                                &pro11Btn, &builtinBtn, &panelClose, &panelKey, &panelScale, &panelVoice, &panelAutoKey, &panelNote, &panelKeyLabel,
-                                                               &moreBtn, &saveFitBtn, &exportBtn, &undoBtn, &panelInfo }) // v21 More-controls panel
+                                                               &moreBtn, &saveFitBtn, &exportBtn, &undoBtn, &exportSoloBtn, &exportDryBtn, &panelInfo }) // v21 More-controls panel + v22 ref vocal export
             addAndMakeVisible(c);
         const char* names[] = { "Song", "Presets", "Voice" };
         for (int i = 0; i < 3; ++i) { tabs[i].setButtonText(names[i]); tabs[i].onClick = [this, i] { if (i != 0) p.stopPreview(); tab = i; resized(); repaint(); }; } // v18: preview auto-stops off the Song tab
@@ -3495,6 +3596,12 @@ public:
         undoBtn.setButtonText("Undo fit knobs");
         undoBtn.setTooltip("Put the knobs/trims back to before the last fit or Reset. Beat key is never touched; the fitted profile stays.");
         undoBtn.onClick = [this] { p.undoFitKnobs(); };
+        exportSoloBtn.setButtonText("Export ref vocal solo");
+        exportSoloBtn.setTooltip("Save the isolated reference vocal (its preset ON, as printed; basic isolation, some beat leaks) as a WAV file.");
+        exportSoloBtn.onClick = [this] { choose("*.wav", true, [this](File f) { p.exportRefVocal(f.withFileExtension("wav"), false); }); };
+        exportDryBtn.setButtonText("Export ref vocal dry-ish");
+        exportDryBtn.setTooltip("Save the approximate dry-ish reference vocal (tails/brightness reduced; baked reverb/tune cannot truly be removed) as a WAV file.");
+        exportDryBtn.onClick = [this] { choose("*.wav", true, [this](File f) { p.exportRefVocal(f.withFileExtension("wav"), true); }); };
         panelInfo.setJustificationType(Justification::topLeft);
         panelInfo.setFont(FontOptions(12.0f)); panelInfo.setColour(Label::textColourId, Colour(0xffa9a9c0));
         bypass.setTooltip("A/B compare: level-matched bypass of VoiceFit (crossfaded, no click). On = your normal chain only.");
@@ -3504,7 +3611,7 @@ public:
         // parameter and behaviour is unchanged from v10.
         for (auto* b : { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load, &source,
                          &flip, &reset, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &modeBox, &tuneModeBox,
-                         &pro11Btn, &builtinBtn, &panelClose, &panelKey, &panelScale, &panelVoice, &panelAutoKey, &moreBtn, &saveFitBtn, &exportBtn, &undoBtn })
+                         &pro11Btn, &builtinBtn, &panelClose, &panelKey, &panelScale, &panelVoice, &panelAutoKey, &moreBtn, &saveFitBtn, &exportBtn, &undoBtn, &exportSoloBtn, &exportDryBtn })
         {
             b->setColour(TextButton::buttonColourId, Colour(0xff1d1d28));
             b->setColour(TextButton::textColourOffId, Colour(0xffe8e8f0));
@@ -3650,7 +3757,7 @@ public:
         g.setColour(Colours::white); g.setFont(FontOptions(24.0f).withStyle("Bold"));
         g.drawText("VoiceFit", 16, 6, 160, 30, Justification::centredLeft);
         g.setColour(Colour(0xffa9a9c0)); g.setFont(FontOptions(12.0f).withStyle("Bold"));
-        g.drawText("v21", 132, 14, 40, 18, Justification::centredLeft); // version visible so the installed build can be verified at a glance
+        g.drawText("v22", 132, 14, 40, 18, Justification::centredLeft); // version visible so the installed build can be verified at a glance
         g.setColour(Colour(0xff4aa8ff)); g.setFont(FontOptions(12.0f).withStyle("Bold"));
         g.drawText("go listen to pradaxshay rn or else", 16, 36, 300, 16, Justification::centredLeft);
         // Panels behind waveform / status / vocal volume / knobs.
@@ -3783,7 +3890,7 @@ public:
         panelNote.setVisible(openPanel); panelKeyLabel.setVisible(which == 1 || which == 2);
         for (int i = 0; i < 7; ++i) { panelSliders[i].setVisible(which == 1 || which == 2); panelLabels[i].setVisible(which == 1 || which == 2); }
         for (int i = 0; i < 5; ++i) { trimSliders[i].setVisible(which == 3); trimLabels[i].setVisible(which == 3); } // v21
-        saveFitBtn.setVisible(which == 3); exportBtn.setVisible(which == 3); undoBtn.setVisible(which == 3); panelInfo.setVisible(which == 3); // v21 extras
+        saveFitBtn.setVisible(which == 3); exportBtn.setVisible(which == 3); undoBtn.setVisible(which == 3); exportSoloBtn.setVisible(which == 3); exportDryBtn.setVisible(which == 3); panelInfo.setVisible(which == 3); // v21 extras + v22 ref export
         // v12: main controls must not draw through the settings panel.
         for (Component* c : std::initializer_list<Component*> { &tabs[0], &tabs[1], &tabs[2], &open, &play, &learn, &save, &load,
                                                                &bypass, &keyDown, &keyVal, &keyUp, &scaleVal, &useSongKeyBtn, &status, &info, &source, &flip, &reset, &modeBox, &tuneModeBox, &list, &vocalVol, &vocalVolLabel, &beatKeyLabel,
@@ -3825,8 +3932,9 @@ public:
             trimLabels[i].setBounds(72, y, 158, 30);
             trimSliders[i].setBounds(238, y, 330, 30);
         }
-        saveFitBtn.setBounds(72, 486, 180, 34); exportBtn.setBounds(260, 486, 180, 34); undoBtn.setBounds(448, 486, 120, 34); // v21: button row below trims, inside panel, no overlap
-        panelInfo.setBounds(72, 530, 496, 62); // v21 fit-confidence readout, panel bottom 608
+        saveFitBtn.setBounds(72, 478, 180, 30); exportBtn.setBounds(260, 478, 180, 30); undoBtn.setBounds(448, 478, 120, 30); // v22: rows tightened for the ref-export row, inside panel, no overlap
+        exportSoloBtn.setBounds(72, 514, 244, 30); exportDryBtn.setBounds(324, 514, 244, 30); // v22 ref vocal export row
+        panelInfo.setBounds(72, 550, 496, 46); // v22 fit-confidence readout, panel bottom 608
         open.setBounds(16, 190, 90, 28); play.setBounds(112, 190, 90, 28); learn.setBounds(208, 190, 140, 28);
         source.setBounds(354, 190, 140, 28); bypass.setBounds(500, 190, 124, 28);
         status.setBounds(16, 226, 608, 22); info.setBounds(16, 248, 608, 22);
@@ -3900,7 +4008,7 @@ private:
             // v20: fitted estimates on the status tooltip (no layout
             // change) so a fit can be logged for acceptance --knobs-json
             // and divergence between references can be checked, not guessed.
-            status.setTooltip("Fitted estimates (refit to land v21 ranges): space "
+            status.setTooltip("Fitted estimates (refit to land v22 ranges): space "
                 + String(p.spaceEst.load(), 2) + " widthEst " + String(p.widthEst.load(), 2)
                 + " brightGap " + String(p.brightGap.load(), 1) + " dB"
                 + " | knobs reverb " + String(p.reverbAmt->get(), 2)
@@ -3945,6 +4053,7 @@ private:
             useSongKeyBtn.setEnabled(p.fitKeyPublic >= 0);
             learn.setButtonText(p.learning ? "Stop" : p.mine.valid ? "Relearn" : "Learn my voice");
             undoBtn.setEnabled(p.hasUndo()); // v21
+            exportSoloBtn.setEnabled(p.hasRefVocal()); exportDryBtn.setEnabled(p.hasRefVocal()); // v22: no fit, no export
             if (panelOpen == 3) // v21 fit-confidence readout, honest isolation stage
                 panelInfo.setText(! p.ref.valid ? "No fit yet. Open or drop a reference song, then Play ref to compare."
                     : "Fit: key " + VoiceFit::keyName(p.fitKeyPublic) + " " + String(roundToInt(p.conf.load() * 100)) + "%"
@@ -3953,6 +4062,7 @@ private:
                       + (p.delaySrc.load() == 3 ? "tempo guess" : p.delaySrc.load() >= 1 ? "measured" : "no echo found")
                       + "\nEstimates: space " + String(p.spaceEst.load(), 2) + " width " + String(p.widthEst.load(), 2)
                       + " brightGap " + String(p.brightGap.load(), 1) + " dB"
+                      + " formant " + String(roundToInt(p.formant->get())) + " drive " + String(p.driveAmt->get(), 2)
                       + "\nIsolation: basic (some beat leaks; Spleeter not bundled). Dry-ish = approximate, baked fx cannot truly be removed.",
                     dontSendNotification);
         }
@@ -3972,7 +4082,7 @@ private:
     TextButton tabs[3], open { "Open" }, play, learn, source, flip { "Relative key" }, reset { "Reset to fit" }, save { "Save" }, load { "Load" }, tune, bypass { "A/B Bypass" }; // v21: existing level-matched bypass, labelled as the A/B compare it is
     TextButton keyDown, keyVal, keyUp, scaleVal, modeBox, tuneModeBox, useSongKeyBtn; // steppers/cycles, no popups
     TextButton pro11Btn, builtinBtn, panelClose, panelKey, panelScale, panelVoice, panelAutoKey;
-    TextButton moreBtn, saveFitBtn, exportBtn, undoBtn; // v21
+    TextButton moreBtn, saveFitBtn, exportBtn, undoBtn, exportSoloBtn, exportDryBtn; // v21 + v22 ref vocal export
     Label panelInfo; // v21 fit-confidence readout (More panel)
     Label panelNote, panelKeyLabel, panelLabels[7], trimLabels[5];
     Slider panelSliders[7], trimSliders[5];
