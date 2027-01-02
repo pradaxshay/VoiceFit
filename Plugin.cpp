@@ -31,7 +31,16 @@ using namespace juce;
  #ifndef NOMINMAX
   #define NOMINMAX
  #endif
+ #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+ #endif
+ #ifndef NOGDI
+  #define NOGDI
+ #endif
  #include <windows.h>
+ #ifdef Rectangle
+  #undef Rectangle
+ #endif
  #include "onnxruntime_c_api.h"
 #else
  #define VF_SPLEETER 0
@@ -4353,7 +4362,7 @@ public:
         g.setColour(Colours::white); g.setFont(FontOptions(24.0f).withStyle("Bold"));
         g.drawText("VoiceFit", 16, 6, 160, 30, Justification::centredLeft);
         g.setColour(Colour(0xffa9a9c0)); g.setFont(FontOptions(12.0f).withStyle("Bold"));
-        g.drawText("v22", 132, 14, 40, 18, Justification::centredLeft); // version visible so the installed build can be verified at a glance
+        g.drawText("v23", 132, 14, 40, 18, Justification::centredLeft); // version visible so the installed build can be verified at a glance
         g.setColour(Colour(0xff4aa8ff)); g.setFont(FontOptions(12.0f).withStyle("Bold"));
         g.drawText("go listen to pradaxshay rn or else", 16, 36, 300, 16, Justification::centredLeft);
         // Panels behind waveform / status / vocal volume / knobs.
