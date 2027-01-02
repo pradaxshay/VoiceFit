@@ -1,13 +1,89 @@
 name: Build VoiceFit
+
 on: [push, workflow_dispatch]
+
 jobs:
+
   build:
+
     runs-on: windows-latest
+
     steps:
+
       - uses: actions/checkout@v4
+
+      # v23 Spleeter beat-remover bundle: pinned ONNX Runtime (MIT,
+      # dynamically loaded by the plugin, never linked) + Deezer
+      # Spleeter 2-stem ONNX models (MIT weights per JOSS, sherpa-onnx
+      # conversion Apache-2.0), sha256-pinned. The header is copied
+      # next to Plugin.cpp so __has_include enables the Spleeter path;
+      # without it the plugin still builds and falls back to basic
+      # isolation. Models/DLL/licenses ship in the artifact bundle
+      # under Contents/Resources/voicefit-models (DLL also beside the
+      # plugin binary). Nothing here is committed to the repo.
+      - name: Fetch Spleeter models and ONNX Runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ort = '1.32.0'
+          Invoke-WebRequest "https://github.com/microsoft/onnxruntime/releases/download/v$ort/onnxruntime-win-x64-$ort.zip" -OutFile ort.zip
+          Expand-Archive ort.zip -DestinationPath ort
+          $root = Get-ChildItem ort -Directory | Select-Object -First 1
+          Copy-Item "$($root.FullName)\include\onnxruntime_c_api.h" .
+          New-Item -ItemType Directory -Force spleeter-bundle | Out-Null
+          Copy-Item "$($root.FullName)\lib\onnxruntime.dll" spleeter-bundle\
+          if (Test-Path "$($root.FullName)\LICENSE") { Copy-Item "$($root.FullName)\LICENSE" spleeter-bundle\LICENSE-ONNXRuntime-MIT.txt }
+          if (Test-Path "$($root.FullName)\ThirdPartyNotices.txt") { Copy-Item "$($root.FullName)\ThirdPartyNotices.txt" spleeter-bundle\ }
+          Invoke-WebRequest "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems/resolve/main/vocals.onnx" -OutFile spleeter-bundle\vocals.onnx
+          Invoke-WebRequest "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems/resolve/main/accompaniment.onnx" -OutFile spleeter-bundle\accompaniment.onnx
+          $expect = @{
+            'vocals.onnx' = 'bdc16ab6bf6117ddd4842c19e80e40e2be188fc555295064d424616b0224ac97'
+            'accompaniment.onnx' = '671ace17acd3720674a2bc14de32ac6292453dec20d9eb0ba4255d4ad8e3d8c0'
+          }
+          foreach ($name in $expect.Keys) {
+            $hash = (Get-FileHash "spleeter-bundle\$name" -Algorithm SHA256).Hash.ToLower()
+            if ($hash -ne $expect[$name]) { throw "sha256 mismatch for $name : $hash" }
+            Write-Host "$name sha256 OK"
+          }
+          Set-Content spleeter-bundle\MODEL-HASHES.txt @(
+            "vocals.onnx sha256 bdc16ab6bf6117ddd4842c19e80e40e2be188fc555295064d424616b0224ac97",
+            "accompaniment.onnx sha256 671ace17acd3720674a2bc14de32ac6292453dec20d9eb0ba4255d4ad8e3d8c0",
+            "onnxruntime.dll ONNX Runtime 1.32.0 win-x64 (MIT, dynamically loaded)"
+          )
+          Set-Content spleeter-bundle\LICENSE-Deezer-MIT.txt @(
+            "Spleeter pre-trained 2-stem models by Deezer Research.",
+            "Source code and pre-trained models distributed under the MIT license",
+            "(Hennequin et al. 2020, JOSS, doi:10.21105/joss.02154).",
+            "https://github.com/deezer/spleeter",
+            "Use on copyrighted material needs right-owner authorization."
+          )
+          Set-Content spleeter-bundle\LICENSE-sherpa-Apache-2.0.txt @(
+            "ONNX conversion files from sherpa-onnx (Apache License 2.0).",
+            "https://github.com/k2-fsa/sherpa-onnx",
+            "Licensed under the Apache License, Version 2.0; see",
+            "http://www.apache.org/licenses/LICENSE-2.0"
+          )
+          Get-ChildItem spleeter-bundle | Select-Object Name, Length
+
       - run: cmake -B build
+
       - run: cmake --build build --config Release
+
+      - name: Bundle Spleeter models into the VST3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $contents = 'build\VoiceFit_artefacts\Release\VST3\VoiceFit.vst3\Contents'
+          New-Item -ItemType Directory -Force "$contents\Resources\voicefit-models" | Out-Null
+          Copy-Item spleeter-bundle\* "$contents\Resources\voicefit-models\" -Recurse
+          Copy-Item spleeter-bundle\onnxruntime.dll "$contents\x86_64-win\"
+          Get-ChildItem -Recurse 'build\VoiceFit_artefacts\Release\VST3' |
+            Select-Object FullName, Length | Format-Table -AutoSize
+
       - uses: actions/upload-artifact@v4
+
         with:
+
           name: VoiceFit-windows-latest
+
           path: build/VoiceFit_artefacts/Release/VST3
